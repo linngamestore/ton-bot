@@ -1,0 +1,11 @@
+name = "ton-bot"
+main = "ton-bot.js"
+compatibility_date = "2025-01-01"
+compatibility_flags = ["nodejs_compat"]
+
+[[kv_namespaces]]
+binding = "DB"
+id = "ed2bbaa768c04451a2e25c36ae171b0d"
+
+[triggers]
+crons = ["*/10 * * * *"]
