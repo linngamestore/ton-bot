@@ -2,6 +2,9 @@
 // Extra secrets for TON auto-send: TON_MNEMONIC (hot wallet 24 words), TONCENTER_KEY (optional)
 import { TonClient, WalletContractV4, internal, toNano, fromNano, Address, SendMode } from "@ton/ton";
 import { mnemonicToPrivateKey, mnemonicValidate, keyPairFromSeed } from "@ton/crypto";
+
+// @ton/crypto browser build expects `window` (not defined in Workers)
+globalThis.window = globalThis;
 // Bindings needed: KV namespace "DB"; secrets BOT_TOKEN, ADMIN_ID, WEBHOOK_SECRET
 
 // Packages only. Prices are NOT hard-coded: the admin sets MMK rates (⚙️ Rate button)
@@ -543,7 +546,33 @@ async function onMessage(env, m) {
     try {
       const { wallet, contract } = await getWallet(env);
       const bal = await contract.getBalance();
-      return send(env, chat, `🔥 Hot wallet (ဒီ address ကို TON ဖြည့်ပါ)\n<code>${wallet.address.toString({ bounceable: false })}</code>\nBalance: <b>${fromNano(bal)}</b> TON`);
+      const addr = wallet.address.toString({ bounceable: false });
+      const balStr = fromNano(bal);
+      const kb = {
+        inline_keyboard: [
+          [{ text: "📋 Copy Address", copy_text: { text: addr } }],
+          [{ text: "📋 Copy Balance", copy_text: { text: balStr } }],
+        ],
+      };
+      // Native Telegram table (Bot API 10.1 rich message)
+      const html =
+        "<h3>🔥 Hot Wallet</h3>" +
+        '<table bordered><tr><th>အကြောင်းအရာ</th><th>တန်ဖိုး</th></tr>' +
+        `<tr><td>Address</td><td><code>${esc(addr)}</code></td></tr>` +
+        `<tr><td>Balance</td><td><b>${esc(balStr)}</b> TON</td></tr></table>` +
+        "<p>ဒီ address ကို TON ဖြည့်ပါ</p>" +
+        // buttons inside the message bubble
+        `<tg-button-row align="center"><tg-button type="copy_text" style="primary" text="${esc(addr)}">📋 Copy Address</tg-button></tg-button-row>` +
+        `<tg-button-row align="center"><tg-button type="copy_text" style="success" text="${esc(balStr)}">📋 Copy Balance</tg-button></tg-button-row>`;
+      const r = await api(env, "sendRichMessage", { chat_id: chat, rich_message: { html } });
+      if (r && r.ok) return;
+      // fallback: old text box if rich messages are unavailable
+      const w1 = 24;
+      const a1 = addr.slice(0, 24), a2 = addr.slice(24);
+      const row = (x) => "│ " + x.padEnd(w1) + " │";
+      const line = "─".repeat(w1 + 2);
+      const table = ["┌" + line + "┐", row("🔥 HOT WALLET (TON)"), "├" + line + "┤", row("Address"), row(a1), row(a2), "├" + line + "┤", row("Balance"), row(balStr + " TON"), "└" + line + "┘"].join("\n");
+      return send(env, chat, `<pre>${esc(table)}</pre>\nဒီ address ကို TON ဖြည့်ပါ`, { reply_markup: kb });
     } catch (e) {
       return send(env, chat, `⚠️ ${esc(e.message)}`);
     }
