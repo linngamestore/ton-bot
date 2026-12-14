@@ -1,7 +1,7 @@
 // Telegram Stars / TON / Premium shop bot - Cloudflare Worker
 // Extra secrets for TON auto-send: TON_MNEMONIC (hot wallet 24 words), TONCENTER_KEY (optional)
 import { TonClient, WalletContractV4, internal, toNano, fromNano, Address, SendMode } from "@ton/ton";
-import { mnemonicToPrivateKey } from "@ton/crypto";
+import { mnemonicToPrivateKey, mnemonicValidate, keyPairFromSeed } from "@ton/crypto";
 // Bindings needed: KV namespace "DB"; secrets BOT_TOKEN, ADMIN_ID, WEBHOOK_SECRET
 
 // Packages only. Prices are NOT hard-coded: the admin sets MMK rates (⚙️ Rate button)
@@ -204,6 +204,7 @@ const featuresText = (isAdmin) =>
       "📌 Pin Update - Star/TON balance + rate pin (၁၀ မိနစ်တစ်ခါ auto)\n" +
       "👥 Group Panel - group ထဲ ခလုတ် panel ပြန်တင်\n" +
       "✅ Approve → Premium auto gift၊ TON auto send၊ Stars manual\n" +
+      "💎 TON တန်းပို့: <code>5 UQ...address</code> (ပမာဏ + address ပို့ရုံ)\n" +
       "<code>/hotwallet</code> · <code>/balance</code> · <code>/setup</code> (command menu)"
     : "");
 
@@ -547,6 +548,29 @@ async function onMessage(env, m) {
       return send(env, chat, `⚠️ ${esc(e.message)}`);
     }
   }
+  // Admin direct send: "5 UQ..." or "/sendton 5 UQ..." -> hot wallet sends TON immediately
+  if (isAdmin) {
+    const mm = text.trim().match(/^(?:\/sendton\s+)?(\d+(?:[.,]\d+)?)\s+([A-Za-z0-9_\-]{48})$/);
+    if (mm) {
+      const amount = Number(mm[1].replace(",", "."));
+      const addr = mm[2];
+      if (!(amount > 0) || amount > MAX_TON) return send(env, chat, `❌ ပမာဏ မှားနေပါတယ် (0 ထက်ကြီး၊ ${MAX_TON} အောက်)`);
+      try { Address.parse(addr); } catch { return send(env, chat, "❌ Wallet address မမှန်ပါ။ ပြန်စစ်ပါ။"); }
+      // duplicate-update guard (Telegram may redeliver while we wait for the chain)
+      const dupKey = `asend:${chat}:${m.message_id}`;
+      if (await env.DB.get(dupKey)) return;
+      await env.DB.put(dupKey, "1", { expirationTtl: 3600 });
+      await send(env, chat, `📤 ပို့နေပါတယ်...\n<b>${esc(String(amount))} TON</b>\n<code>${esc(addr)}</code>`);
+      try {
+        await sendTon(env, addr, amount, "Admin send");
+      } catch (e) {
+        return send(env, chat, e.safe
+          ? `⚠️ ${esc(e.message)}\nဘာမှမပို့ရသေးပါ၊ ပြန်ပို့လို့ရပါတယ်။`
+          : `⚠️ ${esc(e.message)}\nပို့မပို့ မသေချာပါ။ /balance နဲ့ wallet ကို အရင်စစ်ပြီးမှ ပြန်မပို့ပါနဲ့။`);
+      }
+      return send(env, chat, `✅ ပို့ပြီးပါပြီ\n<b>${esc(String(amount))} TON</b>\n<code>${esc(addr)}</code>`);
+    }
+  }
   if (isAdmin && text === "🧾 Pending") {
     const os = await listOrders(env, (o) => ["pending", "approved", "check"].includes(o.status));
     return send(env, chat, "🧾 <b>Pending Orders</b>\n" + ordersTable(os));
@@ -712,10 +736,38 @@ async function onCallback(env, q) {
   }
 }
 
+// ---------- BIP39 (12/24 words) -> ed25519 key, path m/44'/607'/0' ----------
+async function hmac512(keyBytes, dataBytes) {
+  const k = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-512" }, false, ["sign"]);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", k, dataBytes));
+}
+async function bip39Seed(words) {
+  const enc = new TextEncoder();
+  const pw = await crypto.subtle.importKey("raw", enc.encode(words.join(" ").normalize("NFKD")), "PBKDF2", false, ["deriveBits"]);
+  return new Uint8Array(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-512", salt: enc.encode("mnemonic"), iterations: 2048 }, pw, 512));
+}
+async function slip10Ed25519(seed, path) {
+  let I = await hmac512(new TextEncoder().encode("ed25519 seed"), seed);
+  let key = I.slice(0, 32), chain = I.slice(32);
+  for (const idx of path) {
+    const data = new Uint8Array(37);
+    data.set(key, 1);
+    new DataView(data.buffer).setUint32(33, (idx | 0x80000000) >>> 0);
+    I = await hmac512(chain, data);
+    key = I.slice(0, 32);
+    chain = I.slice(32);
+  }
+  return key;
+}
+
 // ---------- TON hot wallet ----------
 async function getWallet(env) {
   if (!env.TON_MNEMONIC) throw new Error("TON_MNEMONIC secret မထည့်ရသေးပါ");
-  const key = await mnemonicToPrivateKey(env.TON_MNEMONIC.trim().split(/\s+/));
+  const words = env.TON_MNEMONIC.trim().split(/\s+/);
+  let key;
+  if (words.length === 24 && (await mnemonicValidate(words))) key = await mnemonicToPrivateKey(words); // classic TON 24 words
+  else if (words.length === 12 || words.length === 24) key = keyPairFromSeed(Buffer.from(await slip10Ed25519(await bip39Seed(words), [44, 607, 0]))); // BIP39 (Keeper new wallets)
+  else throw new Error("TON_MNEMONIC စာလုံး ၁၂ (သို့) ၂၄ လုံး ဖြစ်ရပါမယ်");
   const wallet = WalletContractV4.create({ workchain: 0, publicKey: key.publicKey });
   const client = new TonClient({
     endpoint: "https://toncenter.com/api/v2/jsonRPC",
