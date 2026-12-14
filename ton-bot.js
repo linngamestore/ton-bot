@@ -1,6 +1,6 @@
 // Telegram Stars / TON / Premium shop bot - Cloudflare Worker
 // Extra secrets for TON auto-send: TON_MNEMONIC (hot wallet 24 words), TONCENTER_KEY (optional)
-import { TonClient, WalletContractV4, internal, toNano, fromNano, Address, SendMode } from "@ton/ton";
+import { TonClient, WalletContractV4, WalletContractV5R1, internal, toNano, fromNano, Address, SendMode } from "@ton/ton";
 import { mnemonicToPrivateKey, mnemonicValidate, keyPairFromSeed } from "@ton/crypto";
 
 // @ton/crypto browser build expects `window` (not defined in Workers)
@@ -557,8 +557,10 @@ async function onMessage(env, m) {
       // Native Telegram table (Bot API 10.1 rich message)
       const html =
         "<h3>🔥 Hot Wallet</h3>" +
-        '<table bordered><tr><th>အကြောင်းအရာ</th><th>တန်ဖိုး</th></tr>' +
-        `<tr><td>Address</td><td><code>${esc(addr)}</code></td></tr>` +
+        '<table bordered compact>' +
+        `<tr><td rowspan="3" valign="middle">Address</td><td><code>${esc(addr.slice(0, 16))}</code></td></tr>` +
+        `<tr><td><code>${esc(addr.slice(16, 32))}</code></td></tr>` +
+        `<tr><td><code>${esc(addr.slice(32))}</code></td></tr>` +
         `<tr><td>Balance</td><td><b>${esc(balStr)}</b> TON</td></tr></table>` +
         "<p>ဒီ address ကို TON ဖြည့်ပါ</p>" +
         // buttons inside the message bubble
@@ -797,7 +799,11 @@ async function getWallet(env) {
   if (words.length === 24 && (await mnemonicValidate(words))) key = await mnemonicToPrivateKey(words); // classic TON 24 words
   else if (words.length === 12 || words.length === 24) key = keyPairFromSeed(Buffer.from(await slip10Ed25519(await bip39Seed(words), [44, 607, 0]))); // BIP39 (Keeper new wallets)
   else throw new Error("TON_MNEMONIC စာလုံး ၁၂ (သို့) ၂၄ လုံး ဖြစ်ရပါမယ်");
-  const wallet = WalletContractV4.create({ workchain: 0, publicKey: key.publicKey });
+  // Default W5 (V5R1, current Tonkeeper). Set secret TON_WALLET_VERSION=v4 to use the old V4R2 wallet.
+  const useV4 = String(env.TON_WALLET_VERSION || "").toLowerCase().startsWith("v4");
+  const wallet = useV4
+    ? WalletContractV4.create({ workchain: 0, publicKey: key.publicKey })
+    : WalletContractV5R1.create({ workchain: 0, publicKey: key.publicKey });
   const client = new TonClient({
     endpoint: "https://toncenter.com/api/v2/jsonRPC",
     apiKey: env.TONCENTER_KEY || undefined,
