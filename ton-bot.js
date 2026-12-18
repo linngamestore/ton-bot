@@ -1,6 +1,7 @@
 // Telegram Stars / TON / Premium shop bot - Cloudflare Worker
 // Extra secrets for TON auto-send: TON_MNEMONIC (hot wallet 24 words), TONCENTER_KEY (optional)
-import { TonClient, WalletContractV4, WalletContractV5R1, internal, toNano, fromNano, Address, SendMode } from "@ton/ton";
+// Optional secrets for Stars auto-buy via Fragment (unofficial web API): FRAGMENT_COOKIE, FRAGMENT_HASH. Without them Stars stay manual.
+import { TonClient, WalletContractV4, WalletContractV5R1, internal, toNano, fromNano, Address, SendMode, Cell, beginCell, storeStateInit } from "@ton/ton";
 import { mnemonicToPrivateKey, mnemonicValidate, keyPairFromSeed } from "@ton/crypto";
 
 // @ton/crypto browser build expects `window` (not defined in Workers)
@@ -56,6 +57,230 @@ const send = (env, chat_id, text, extra = {}) =>
 
 const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
+// ---------- admins ----------
+// ADMIN_ID (secret) = Owner: always an admin, cannot be removed. More admins are added INSIDE the bot
+// (👮 Admin စီမံ / /addadmin <id>) and stored in KV key "admins". Optional secret ADMIN_IDS="111,222" = extra permanent admins.
+const isOwner = (env, id) => String(id) === String(env.ADMIN_ID);
+const kvAdmins = async (env) => ((await env.DB.get("admins", "json")) || []).map(String);
+async function getAdmins(env) {
+  const fromEnv = String(env.ADMIN_IDS || "").split(/[\s,]+/).filter(Boolean);
+  return [...new Set([String(env.ADMIN_ID), ...fromEnv, ...(await kvAdmins(env))])];
+}
+const isAdminId = async (env, id) => (await getAdmins(env)).includes(String(id));
+// run fn(adminId) for every admin; one admin failing (e.g. never pressed /start) never blocks the others
+async function eachAdmin(env, fn) {
+  for (const id of await getAdmins(env)) {
+    try { await fn(id); } catch (e) { console.error("admin notify failed", id, e && e.message); }
+  }
+}
+
+async function adminsMenu(env, chat, uid) {
+  await setState(env, uid, { step: "addadmin" });
+  const all = await getAdmins(env);
+  const extra = await kvAdmins(env);
+  const role = (id) => (isOwner(env, id) ? "👑 Owner" : extra.includes(id) ? "Admin" : "Admin (secret)");
+  const rows = all.map((id) => [id, role(id)]);
+  const owner = isOwner(env, uid);
+  const blocks = [
+    rpara("👮 Admins", true),
+    rtable(["ID", "Role"], rows),
+    rpara("Admin အသစ်ထည့်ရန် သူ့ Telegram ID ကို ပို့ပါ (ဥပမာ 123456789)"),
+    rpara("ID မသိရင် အဲ့လူကို ဒီ Bot မှာ /myid ရိုက်ခိုင်းပါ။ (သူက Bot ကို /start အရင်နှိပ်ထားရပါမယ်)"),
+  ];
+  const kb = owner ? extra.slice(0, 10).map((id) => [{ text: `❌ ${id} ဖြုတ်မယ်`, callback_data: `adel:${id}` }]) : [];
+  const classic = "👮 <b>Admins</b>\n<pre>" + rows.map(([id, r]) => `${id}  ${r}`).join("\n") + "</pre>\nAdmin အသစ်ထည့်ရန် Telegram ID ပို့ပါ (သို့) <code>/addadmin 123456789</code>\nID မသိရင် အဲ့လူကို Bot မှာ /myid ရိုက်ခိုင်းပါ။";
+  return sendRich(env, chat, blocks, classic, kb.length ? { reply_markup: { inline_keyboard: kb } } : {});
+}
+async function addAdmin(env, chat, by, raw) {
+  const id = String(raw || "").trim();
+  if (!/^\d{5,15}$/.test(id))
+    return send(env, chat, "❌ Telegram ID က ဂဏန်းပဲ ဖြစ်ရပါမယ် (ဥပမာ 123456789)။ ပြန်ပို့ပါ။\nID မသိရင် အဲ့လူကို Bot မှာ /myid ရိုက်ခိုင်းပါ။");
+  await setState(env, by, {});
+  if ((await getAdmins(env)).includes(id)) return send(env, chat, "ဒီလူက Admin ဖြစ်ပြီးသားပါ။");
+  const list = await kvAdmins(env);
+  list.push(id);
+  await env.DB.put("admins", JSON.stringify(list));
+  await setAdminCommands(env, id);
+  const r = await send(env, id, "🎉 သင့်ကို ဒီ Bot ရဲ့ <b>Admin</b> အဖြစ် ခန့်အပ်လိုက်ပါပြီ။\nအောက်က ခလုတ်တွေနဲ့ စီမံနိုင်ပါပြီ။", adminKb);
+  return send(env, chat, `✅ Admin ထည့်ပြီးပါပြီ: <code>${id}</code>` + (r && r.ok ? "" : "\n⚠️ သူ့ဆီ message မပို့နိုင်ပါ - Bot ကို /start နှိပ်ခိုင်းပါ။ နှိပ်ပြီးမှ order / သတိပေးချက်တွေ ရပါမယ်။"));
+}
+async function removeAdmin(env, chat, by, raw) {
+  if (!isOwner(env, by)) return send(env, chat, "🔐 Admin ဖြုတ်ခွင့် Owner (ADMIN_ID) ပဲ ရှိပါတယ်။");
+  const id = String(raw || "").trim();
+  const list = await kvAdmins(env);
+  if (!list.includes(id)) return send(env, chat, "ဒီ ID က Bot ထဲမှာ ထည့်ထားတဲ့ Admin စာရင်းထဲ မရှိပါ။ (Owner / secret Admin ကို ဒီကနေ မဖြုတ်နိုင်ပါ)");
+  await env.DB.put("admins", JSON.stringify(list.filter((x) => x !== id)));
+  await clearAdminCommands(env, id);
+  await send(env, id, "⛔ သင့်ရဲ့ Admin ခွင့်ပြုချက်ကို ရုပ်သိမ်းလိုက်ပါပြီ။", userKb);
+  return send(env, chat, `⛔ Admin ဖြုတ်ပြီးပါပြီ: <code>${esc(id)}</code>`);
+}
+
+// ---------- command menu (the "Menu" button next to the input box) ----------
+// Customers see a short menu; every admin's own chat gets an extended menu with 🔥 Hot wallet - no typing needed.
+const CMD_PRIVATE = [
+  { command: "start", description: "🏠 Bot စတင်ရန်" },
+  { command: "price", description: "📋 စျေးနှုန်းစာရင်း" },
+  { command: "rate", description: "📈 MMK rate နဲ့ update အချိန်" },
+  { command: "myid", description: "🆔 ကိုယ့် Telegram ID" },
+  { command: "help", description: "ℹ️ Features ကြည့်ရန်" },
+];
+const CMD_GROUP = [
+  { command: "price", description: "📋 စျေးနှုန်းစာရင်း" },
+  { command: "rate", description: "📈 MMK rate" },
+  { command: "ton", description: "TON quote: /ton 5 wallet" },
+  { command: "stars", description: "Stars quote: /stars 100 @user" },
+  { command: "premium", description: "Premium quote: /premium 3" },
+  { command: "help", description: "ℹ️ Features ကြည့်ရန်" },
+];
+const CMD_ADMIN = [
+  { command: "start", description: "🏠 Bot စတင်ရန်" },
+  { command: "hotwallet", description: "🔥 Hot wallet (address + balance)" },
+  { command: "balance", description: "💰 Stars + TON balance" },
+  { command: "pending", description: "🧾 Pending orders" },
+  { command: "price", description: "📋 စျေးနှုန်းစာရင်း" },
+  { command: "rate", description: "📈 MMK rate" },
+  { command: "admins", description: "👮 Admin စီမံ" },
+  { command: "help", description: "ℹ️ Features ကြည့်ရန်" },
+];
+const setAdminCommands = (env, id) =>
+  api(env, "setMyCommands", { commands: CMD_ADMIN, scope: { type: "chat", chat_id: Number(id) } }).catch(() => null);
+const clearAdminCommands = (env, id) =>
+  api(env, "deleteMyCommands", { scope: { type: "chat", chat_id: Number(id) } }).catch(() => null);
+async function setupCommands(env) {
+  const a = await api(env, "setMyCommands", { commands: CMD_PRIVATE, scope: { type: "all_private_chats" } });
+  const g = await api(env, "setMyCommands", { commands: CMD_GROUP, scope: { type: "all_group_chats" } });
+  await api(env, "setMyCommands", { commands: CMD_PRIVATE }); // default scope
+  await api(env, "setChatMenuButton", { menu_button: { type: "commands" } }); // show the "Menu" button
+  for (const id of await getAdmins(env)) await setAdminCommands(env, id);
+  return a.ok && g.ok;
+}
+
+// ---------- settings: a 2nd keyboard layer (⚙️ Settings), everything by buttons ----------
+// Stored in KV key "settings": { footer, pay, contact, welcome, lowton }
+const getSettings = async (env) => (await env.DB.get("settings", "json")) || {};
+const payInfo = async (env) => {
+  const v = (await getSettings(env)).pay;
+  return v ? esc(v) : PAY_INFO;
+};
+const settingsKb = () => ({
+  reply_markup: {
+    keyboard: blueKb([
+      ["🧾 Receipt Footer", "👁 Receipt ကြည့်"],
+      ["💳 Payment Info", "📞 Admin Contact"],
+      ["👋 Welcome စာ", "⚠️ Low TON"],
+      ["⭐ Fragment", "👮 Admin စီမံ"],
+      ["🔗 Connect", "⬅️ Back"],
+    ]),
+    resize_keyboard: true,
+    is_persistent: true,
+  },
+});
+const SET_ITEMS = { "🧾 Receipt Footer": "footer", "💳 Payment Info": "pay", "📞 Admin Contact": "contact", "👋 Welcome စာ": "welcome", "⚠️ Low TON": "lowton" };
+// pressing any of these buttons cancels a half-finished "send me the new value" step
+const ADMIN_LABELS = new Set([
+  "📋 စျေးနှုန်း", "💰 Balance", "🔥 Hot Wallet", "🧾 Pending", "⚙️ Rate သတ်မှတ်", "📌 Pin Update", "ℹ️ Features", "⚙️ Settings", "⬅️ Back",
+  "🧾 Receipt Footer", "👁 Receipt ကြည့်", "💳 Payment Info", "📞 Admin Contact", "👋 Welcome စာ", "⚠️ Low TON", "⭐ Fragment", "👮 Admin စီမံ", "🔗 Connect",
+]);
+
+async function settingsMenu(env, chat) {
+  const st = await getSettings(env);
+  const short = (v) => (v ? String(v).replace(/\s+/g, " ").slice(0, 26) : "-");
+  const low = Number(st.lowton) > 0 ? st.lowton : Number(env.LOW_TON_ALERT) > 0 ? env.LOW_TON_ALERT : 2;
+  const rows = [["Footer", short(st.footer)], ["Payment", short(st.pay)], ["Contact", short(st.contact)], ["Welcome", short(st.welcome)], ["Low TON", low + " TON"], ["Fragment", (await fragConfig(env)) ? "✅ on" : "-"]];
+  return send(env, chat, "⚙️ <b>Settings</b>\n<pre>" + rows.map(([k, v]) => k.padEnd(9) + esc(v)).join("\n") + "</pre>\nပြောင်းချင်တာကို အောက်က ခလုတ်ကနေ ရွေးပါ 👇", settingsKb());
+}
+
+async function settingPrompt(env, key) {
+  const st = await getSettings(env);
+  const cur = (v, d) => `\n\nလက်ရှိ: <code>${esc(v || d || "-")}</code>`;
+  if (key === "footer")
+    return "🧾 <b>Receipt Footer</b>\nStars receipt အောက်ဆုံးမှာ ပေါ်စေချင်တဲ့ စာကို ပို့ပါ (ဥပမာ: MyShop Stars)။\n<code>======= စာ =======</code> ပုံစံကို auto ပတ်ပေးပါမယ်။ (= ပါပြီးသားစာဆိုရင် အဲ့အတိုင်းပဲ ထည့်ပေးမယ်)\nဖျက်ချင်ရင် <code>-</code> ပို့ပါ။" + cur(st.footer);
+  if (key === "pay")
+    return "💳 <b>Payment Info</b>\nCustomer တွေ ငွေလွှဲရမယ့် အချက်အလက်ကို ပို့ပါ (ဥပမာ: KBZPay / WavePay: 09xxxxxxxxx (နာမည်))။ စာကြောင်းခွဲလို့ရပါတယ်။\nမူလစာပြန်သုံးချင်ရင် <code>-</code> ပို့ပါ။" + cur(st.pay, PAY_INFO);
+  if (key === "contact")
+    return "📞 <b>Admin Contact</b>\nCustomer တွေ ဆက်သွယ်ရမယ့် @username ကို ပို့ပါ။" + cur(st.contact, "@your_admin_username");
+  if (key === "welcome")
+    return "👋 <b>Welcome စာ</b>\n/start နှိပ်ရင် Customer ကို ပြမယ့် စာကို ပို့ပါ။\nမူလစာပြန်သုံးချင်ရင် <code>-</code> ပို့ပါ။" + cur(st.welcome);
+  const low = Number(st.lowton) > 0 ? st.lowton : Number(env.LOW_TON_ALERT) > 0 ? env.LOW_TON_ALERT : 2;
+  return `⚠️ <b>Low TON alert</b>\nHot wallet မှာ TON ဘယ်လောက် (သို့) အောက်ရောက်ရင် Admin အားလုံးကို သတိပေးမလဲ။ ဂဏန်းပို့ပါ (ဥပမာ 2)။\n\nလက်ရှိ: <code>${low} TON</code>`;
+}
+
+async function saveSetting(env, chat, uid, key, val) {
+  const cur = await getSettings(env);
+  const clear = val === "-";
+  if (key === "lowton") {
+    const n = Number(val.replace(",", "."));
+    if (!(n > 0 && n < 1000000)) return send(env, chat, "❌ ဂဏန်းမှန်မှန် ပို့ပါ (ဥပမာ 2)");
+    cur.lowton = n;
+    await env.DB.delete("lowton"); // re-arm the alert for the new limit
+  } else if (key === "contact") {
+    if (!clear && !/^@?[A-Za-z0-9_]{4,32}$/.test(val)) return send(env, chat, "❌ @username မှန်မှန် ပို့ပါ (ဥပမာ @myshop_admin)");
+    cur.contact = clear ? "" : "@" + val.replace(/^@/, "");
+  } else {
+    cur[key] = clear ? "" : val.slice(0, 600);
+  }
+  await env.DB.put("settings", JSON.stringify(cur));
+  await setState(env, uid, {});
+  await send(env, chat, clear ? "🗑 ဖျက်ပြီး မူလအတိုင်း ပြန်သုံးပါမယ်။" : "✅ သိမ်းပြီးပါပြီ။", settingsKb());
+  if (key === "footer") return previewReceipts(env, chat);
+}
+
+async function previewReceipts(env, chat) {
+  const st = await getSettings(env);
+  const o = { id: "SAMPLE", target: "@username", qty: 100 };
+  await send(env, chat, "👁 <b>Customer မြင်ရမယ့် receipt</b>\n\n" + starReceipt(o, st, { name: "Sample Name" }));
+  return send(env, chat, "👁 <b>Admin မြင်ရမယ့် receipt</b>\n\n" + starReceipt(o, st, { name: "Sample Name", nano: "2026100000", admin: true, before: "17.0615", after: "15.0230" }));
+}
+
+// ---------- Stars receipt ----------
+const mmtTime = (ts = Date.now()) => {
+  const d = new Date(ts + 6.5 * 3600 * 1000);
+  const p = (n) => String(n).padStart(2, "0");
+  const h = d.getUTCHours();
+  return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(h % 12 || 12)}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())} ${h < 12 ? "AM" : "PM"} (MMT)`;
+};
+const ton4 = (n) => fromNano(n).replace(/(\.\d{4})\d+$/, "$1");
+const footerLine = (st) => {
+  const f = String((st && st.footer) || "").trim();
+  return f ? (f.includes("=") ? f : `======= ${f} =======`) : "";
+};
+// Customer version: Recipient (name + @username), Stars, order, time, footer. Admin version also has Cost + hot wallet Before/After.
+function starReceipt(o, st, { name, nano, before, after, admin } = {}) {
+  const un = String(o.target || "").replace(/^@/, "");
+  const who = name ? `${esc(name)} (@${esc(un)})` : `@${esc(un)}`;
+  const lines = ["===== ⭐ <b>STAR RECEIPT</b> =====", "", `💳 <b>Recipient</b> » ${who}`, `⭐ <b>Stars</b> » ${o.qty}`];
+  if (admin && nano) lines.push(`💎 <b>Cost</b> » ${ton4(nano)} TON`);
+  lines.push(`🧾 <b>Order</b> » #${esc(o.id)}`);
+  if (admin && before) lines.push("", `<b>Before</b> » ${before} TON`, `<b>After</b> » ${after} TON`);
+  lines.push("", "🕒 <b>Created At:</b>", mmtTime());
+  const f = footerLine(st);
+  if (f) lines.push("", esc(f));
+  return lines.join("\n");
+}
+
+// ---------- low TON alert ----------
+// When the hot wallet balance is <= LOW_TON (default 2 TON) every admin gets ONE alert. The flag is cleared once the
+// balance goes back above the limit, so a refill re-arms it. Optional secret LOW_TON_ALERT overrides the 2.
+async function lowTonCheck(env, nano, addr) {
+  const stg = await getSettings(env);
+  const limit = Number(stg.lowton) > 0 ? Number(stg.lowton) : Number(env.LOW_TON_ALERT) > 0 ? Number(env.LOW_TON_ALERT) : 2;
+  const exact = fromNano(nano);
+  const flagged = await env.DB.get("lowton");
+  if (Number(exact) > limit) {
+    if (flagged) await env.DB.delete("lowton");
+    return;
+  }
+  if (flagged) return;
+  await env.DB.put("lowton", "1"); // set first so two overlapping checks don't alert twice
+  const shown = exact.replace(/(\.\d{3})\d+$/, "$1");
+  const msg = `💎 Hot wallet မှာ TON <b>${shown}</b> ပဲ ကျန်ပါတော့တယ်။ TON ဖြည့်ပေးပါ။`;
+  const rows = [["Hot wallet", shown + " TON"], ["Alert at", limit + " TON"]];
+  await eachAdmin(env, (id) =>
+    sendRich(env, id, [rpara("⚠️ TON ကျန်နည်းပါပြီ", true), rtable(["Item", "Value"], rows), rpara(plain(msg))],
+      "⚠️ <b>TON ကျန်နည်းပါပြီ</b>\n" + msg,
+      { reply_markup: { inline_keyboard: [[{ text: "📋 Copy Address", copy_text: { text: addr } }]] } }));
+}
+
 // ---------- rich (table grid) messages ----------
 // Every list below is sent as a native Telegram table (same look as /hotwallet). If Telegram refuses the rich
 // message, the old <pre> text version is sent instead, so nothing is ever lost.
@@ -94,7 +319,7 @@ const receiptTable = (o) => {
 // Admin card: table + full target (tap-to-copy). Customer card: table only.
 const adminCard = (o) =>
   `🧾 <b>Order #${o.id}</b>\n` + receiptTable(o) + (o.product === "premium" ? "" : `<code>${esc(o.target)}</code>`);
-const userCard = (o, head) => `${head}\n` + receiptTable(o);
+const userCard = (o, head) => `${head}\n` + receiptTable(o) + (o.product === "premium" ? "" : `<code>${esc(o.target)}</code>`);
 
 // Edit the admin's original message in place (new status, buttons removed)
 const refreshCard = async (env, q, o) => {
@@ -145,8 +370,9 @@ const adminKb = {
   reply_markup: {
     keyboard: blueKb([
       ["📋 စျေးနှုန်း", "💰 Balance"],
+      ["🔥 Hot Wallet", "🧾 Pending"],
       ["⚙️ Rate သတ်မှတ်", "📌 Pin Update"],
-      ["ℹ️ Features", "🔗 Connect"],
+      ["ℹ️ Features", "⚙️ Settings"],
     ]),
     resize_keyboard: true,
     is_persistent: true,
@@ -206,7 +432,7 @@ const receiptRows = (o) => [
   ["Item", itemName(o)],
   ["Price", o.price.replace("ကျပ် ", "") + " MMK"],
   ["User", o.username ? "@" + o.username : String(o.uid)],
-  ["To", o.product === "premium" ? "own account" : shortAddr(o.target)],
+  ["To", o.product === "premium" ? "own account" : String(o.target)],
   ["Status", STATUS[o.status] || o.status],
 ];
 const receiptRich = (o, head) => [rpara(plain(head)), rtable([`Order #${o.id}`, ""], receiptRows(o))];
@@ -250,8 +476,10 @@ async function adminDash(env, cfg) {
   let ton = "-";
   if (env.TON_MNEMONIC) {
     try {
-      const { contract } = await getWallet(env);
-      ton = fromNano(await contract.getBalance()).replace(/(\.\d{3})\d+$/, "$1") + " TON"; // 3 decimals, never rounded up
+      const { wallet, contract } = await getWallet(env);
+      const nano = await contract.getBalance();
+      ton = fromNano(nano).replace(/(\.\d{3})\d+$/, "$1") + " TON"; // 3 decimals, never rounded up
+      await lowTonCheck(env, nano, wallet.address.toString({ bounceable: false })); // runs after every send, every 10 min (cron) and on Pin Update
     } catch {}
   }
   const text = `📌 <b>Balance & Rate</b>\n<pre>Bot Stars  : ${stars}\nHot wallet : ${ton}</pre>\n⚙️ <b>MMK Rate</b>\n${rateTable(cfg)}\n${latestLine(cfg)}\n🔄 Checked ${stamp()}`;
@@ -289,7 +517,10 @@ async function upsertPin(env, key, chat_id, p) {
 }
 async function refreshPins(env) {
   const cfg = await getCfg(env);
-  await upsertPin(env, "admin", env.ADMIN_ID, await adminDash(env, cfg));
+  const dash = await adminDash(env, cfg); // built once, pinned for every admin (Owner keeps the original "admin" pin key)
+  for (const id of await getAdmins(env)) {
+    try { await upsertPin(env, isOwner(env, id) ? "admin" : `admin:${id}`, id, dash); } catch (e) { console.error("pin failed", id, e && e.message); }
+  }
   if (env.CHANNEL_ID) await upsertPin(env, "channel", env.CHANNEL_ID, customerDash(cfg));
 }
 const touchPins = (env) => refreshPins(env).catch(() => {});
@@ -312,9 +543,13 @@ const featuresText = (isAdmin) =>
       "💎 TON ဝယ်/ပို့: <code>5 UQ...wallet</code> (amount + wallet address) → Hot wallet ကနေ ပို့ပြီး order status ပြ\n" +
       "🔐 Group ခွင့်ပြု: group ထဲမှာ <code>/allowgroup</code> (သို့) ဒီမှာ <code>/allowgroup &lt;id&gt;</code> · <code>/removegroup</code> · <code>/groups</code>\n" +
       "🔐 Group ထဲမှာ Admin ပဲ: <code>/shop</code> (quote ခလုတ်) · <code>/ton 5 UQ..</code> · <code>5 UQ..</code> (TON တန်းပို့) · member message ကို Reply လုပ်ရင် သူ့အတွက် quote\n" +
+      "⚙️ <b>Settings</b> ခလုတ် → Receipt Footer · Payment Info · Admin Contact · Welcome စာ · Low TON · Fragment · Admin စီမံ · Connect (command မလို၊ ခလုတ်တွေနဲ့ပဲ)\n" +
+      "👮 Admin အများကြီး: <code>/addadmin &lt;id&gt;</code> (သို့) 👮 Admin စီမံ · <code>/admins</code> · <code>/removeadmin &lt;id&gt;</code> (Owner ပဲ) · <code>/myid</code> (ကိုယ့် ID ကြည့်)\n" +
+      "⭐ Stars auto: FRAGMENT_COOKIE + FRAGMENT_HASH (သို့) /fragsetup နဲ့ ဖုန်းကနေ ထည့်ထားရင် Approve နှိပ်တာနဲ့ Fragment ကနေ Stars ကို auto ဝယ်ပို့ (ရှုံးမယ့် order / FRAGMENT_MAX_TON ကျော်ရင် Pay ခလုတ်နဲ့ မေး) · <code>/fragcheck @user</code> (စမ်းကြည့်၊ ဘာမှမပေး)\n" +
+      "⚠️ Hot wallet TON 2 ခု (သို့) အောက်ရောက်ရင် Admin အားလုံးဆီ auto သတိပေး\n" +
       "✅ Approve → Premium auto gift၊ TON auto send၊ Stars manual\n" +
       "💎 TON တန်းပို့: <code>5 UQ...address</code> (ပမာဏ + address ပို့ရုံ)\n" +
-      "<code>/hotwallet</code> · <code>/balance</code> · <code>/setup</code> (command menu)"
+      "🔥 Input box ဘေးက <b>Menu</b> ခလုတ်ကနေ Hot wallet · Balance · Pending နှိပ်ရုံ (/start နှိပ်ရင် auto ပေါ်) · <code>/setup</code> (menu ပြန်သတ်မှတ်)"
     : "");
 
 // ---------- group support: quotes ----------
@@ -391,9 +626,9 @@ async function blockGroup(env, id) {
 const answerCb = (env, q, text, alert) => api(env, "answerCallbackQuery", { callback_query_id: q.id, ...(text ? { text, show_alert: !!alert } : {}) });
 // Bot added to a group that is not allowed: stay silent there, ask the Admin in private.
 const tellAdminNewGroup = (env, chat) =>
-  send(env, env.ADMIN_ID, `👥 Bot ကို group ထဲ ထည့်ထားပါတယ်\n<b>${esc(chat.title || "")}</b>\n<code>${chat.id}</code>\nခွင့်မပြုမချင်း group ထဲမှာ ဘာမှမလုပ်ပါဘူး။`, {
+  eachAdmin(env, (id) => send(env, id, `👥 Bot ကို group ထဲ ထည့်ထားပါတယ်\n<b>${esc(chat.title || "")}</b>\n<code>${chat.id}</code>\nခွင့်မပြုမချင်း group ထဲမှာ ဘာမှမလုပ်ပါဘူး။`, {
     reply_markup: { inline_keyboard: [[{ text: "✅ ဒီ group ကို ခွင့်ပြုမယ်", callback_data: `gallow:${chat.id}` }]] },
-  });
+  }));
 
 // ---- quote builders (used by buttons, replies and commands) ----
 async function quoteTon(env, m, me, cfg, num, addr) {
@@ -449,7 +684,7 @@ async function askReply(env, q, pending, text, placeholder) {
 async function onGroupCb(env, q, a, b) {
   const chat = q.message.chat.id;
   if (!(await groupAllowed(env, chat))) return answerCb(env, q, "⛔ ဒီ group ကို Admin ခွင့်မပြုထားပါ", true);
-  if (String(q.from.id) !== String(env.ADMIN_ID) && a !== "price" && a !== "rate") return answerCb(env, q, "🔐 Admin ပဲ သုံးလို့ရပါတယ်", true);
+  if (a !== "price" && a !== "rate" && !(await isAdminId(env, q.from.id))) return answerCb(env, q, "🔐 Admin ပဲ သုံးလို့ရပါတယ်", true);
   await answerCb(env, q);
   const me = await botName(env);
   const cfg = await getCfg(env);
@@ -503,7 +738,6 @@ async function onGroupCb(env, q, a, b) {
 const DIRECT_SEND_RE = /^(?:\/sendton(?:@\w+)?\s+)?(\d+(?:[.,]\d+)?)\s+([A-Za-z0-9_\-]{48})$/;
 async function onGroup(env, m) {
   const me = await botName(env);
-  const isAdmin = String(m.from.id) === String(env.ADMIN_ID);
   // bot just added to a group: panel only if the group is allowed, otherwise ask the Admin (in private)
   if (m.new_chat_members && m.new_chat_members.some((u) => u.is_bot && (u.username || "").toLowerCase() === me.toLowerCase())) {
     if (await groupAllowed(env, m.chat.id)) return postPanel(env, m.chat.id);
@@ -515,8 +749,11 @@ async function onGroup(env, m) {
   const isCmd = text.startsWith("/");
   const rt = m.reply_to_message;
   const replyToBot = !!(rt && rt.from && rt.from.is_bot && (rt.from.username || "").toLowerCase() === me.toLowerCase());
-  const direct = isAdmin && !isCmd ? text.match(DIRECT_SEND_RE) : null;
+  const maybeDirect = !isCmd ? text.match(DIRECT_SEND_RE) : null;
   // Nothing here is for the bot: no KV read, no reply (a busy group costs nothing)
+  if (!isCmd && !replyToBot && !maybeDirect) return;
+  const isAdmin = await isAdminId(env, m.from.id);
+  const direct = isAdmin ? maybeDirect : null;
   if (!isCmd && !(isAdmin && (replyToBot || direct))) return;
 
   const [head, ...args] = text.split(/\s+/);
@@ -600,7 +837,7 @@ async function startFromQuote(env, chat, uid, id, kb) {
   await setState(env, uid, st);
   const changed = n !== s.price ? "\n⚠️ Rate ပြောင်းသွားလို့ စျေးအသစ်နဲ့ပါ။" : "";
   const to = s.product === "premium" ? "(သင့် account ကိုပဲ ပေးပါမယ်)" : `<code>${esc(s.target)}</code>`;
-  return send(env, chat, `${esc(s.label)}\nစျေးနှုန်း: ${st.price}${changed}\n${to}\n\n${PAY_INFO}`, kb);
+  return send(env, chat, `${esc(s.label)}\nစျေးနှုန်း: ${st.price}${changed}\n${to}\n\n${await payInfo(env)}`, kb);
 }
 
 async function saveRate(env, chat, key, raw) {
@@ -627,6 +864,12 @@ const ordersTable = (os) =>
 
 const getState = async (env, uid) => (await env.DB.get(`st:${uid}`, "json")) || {};
 const setState = (env, uid, s) => env.DB.put(`st:${uid}`, JSON.stringify(s), { expirationTtl: 3600 });
+
+// Shown right after the customer sends a wallet address / @username, so they can check it before paying
+const addrEcho = (st, pay) => {
+  const ton = st.product === "ton";
+  return `${esc(st.label)}\nစျေးနှုန်း: ${st.price}\n\n📍 ${ton ? "Wallet address" : "Username"} မှန်မမှန် စစ်ပါ:\n<code>${esc(st.target)}</code>\n(မှားနေရင် မှန်တဲ့ ${ton ? "address" : "@username"} ကို ပြန်ပို့ပါ)\n\n${pay}`;
+};
 
 export default {
   // cron (every 10 min): keeps the pinned Star balance / rates fresh
@@ -730,33 +973,52 @@ async function onMessage(env, m) {
   const chat = m.chat.id;
   const text = m.text || "";
 
-  const isAdmin = String(uid) === String(env.ADMIN_ID);
+  const isAdmin = await isAdminId(env, uid);
 
   if (text === "/start" || text.startsWith("/start ")) {
     await setState(env, uid, {});
     const kb = isAdmin ? adminKb : userKb;
+    if (isAdmin) await setAdminCommands(env, uid); // 🔥 Hot wallet etc. appear in the Menu button automatically
     const payload = text.slice(7).trim();
     if (payload.startsWith("q_")) return startFromQuote(env, chat, uid, payload.slice(2), kb);
-    return send(env, chat, "မင်္ဂလာပါ! 👋\n⭐ Stars၊ 💎 TON၊ 👑 Premium ဝယ်ယူနိုင်ပါတယ်။\nအသုံးပြုနည်းကို ℹ️ Features မှာ ကြည့်ပါ။", kb);
+    const wl = (await getSettings(env)).welcome;
+    return send(env, chat, wl ? esc(wl) : "မင်္ဂလာပါ! 👋\n⭐ Stars၊ 💎 TON၊ 👑 Premium ဝယ်ယူနိုင်ပါတယ်။\nအသုံးပြုနည်းကို ℹ️ Features မှာ ကြည့်ပါ။", kb);
   }
   if (text === "ℹ️ Features" || text === "/help") return send(env, chat, featuresText(isAdmin));
+  if (text === "/myid") return send(env, chat, `🆔 သင့် Telegram ID: <code>${uid}</code>`);
+  if (isAdmin && ADMIN_LABELS.has(text)) await setState(env, uid, {}); // a button press cancels any half-finished step
+  if (isAdmin && text === "⚙️ Settings") return settingsMenu(env, chat);
+  if (isAdmin && text === "⬅️ Back") return send(env, chat, "🏠 Main menu", adminKb);
+  if (isAdmin && SET_ITEMS[text]) {
+    await setState(env, uid, { step: "setset", key: SET_ITEMS[text] });
+    return send(env, chat, await settingPrompt(env, SET_ITEMS[text]));
+  }
+  if (isAdmin && text === "👁 Receipt ကြည့်") return previewReceipts(env, chat);
+  if (isAdmin && (text === "👮 Admin စီမံ" || text === "/admins")) return adminsMenu(env, chat, uid);
+  if (isAdmin && text.startsWith("/addadmin")) {
+    const id = text.trim().split(/\s+/)[1];
+    return id ? addAdmin(env, chat, uid, id) : adminsMenu(env, chat, uid);
+  }
+  if (isAdmin && text.startsWith("/removeadmin")) return removeAdmin(env, chat, uid, text.trim().split(/\s+/)[1]);
+  // Fragment (Stars auto) - the ⭐ Fragment button opens an inline menu; the old commands still work too
+  if (isAdmin && text === "⭐ Fragment") return fragMenu(env, chat);
+  if (isAdmin && text === "/fragsetup") return fragHelp(env, chat);
+  if (isAdmin && text.startsWith("/setfragment")) {
+    const body = text.replace(/^\/setfragment(?:@\w+)?\s*/, "");
+    return body ? saveFragment(env, chat, m, body) : fragHelp(env, chat);
+  }
+  if (isAdmin && text === "/clearfragment") {
+    await env.DB.delete("fragment");
+    return send(env, chat, "🗑 Fragment session ဖျက်ပြီးပါပြီ။ (secret ထည့်ထားရင် အဲ့ဒါကို ဆက်သုံးပါမယ်)");
+  }
+  if (isAdmin && text.startsWith("/fragcheck")) return fragTest(env, chat, text.trim().split(/\s+/)[1]);
   if (isAdmin && text === "/setup") {
-    const r = await api(env, "setMyCommands", {
-      commands: [
-        { command: "start", description: "Bot စတင်ရန်" },
-        { command: "price", description: "စျေးနှုန်းစာရင်း" },
-        { command: "rate", description: "MMK rate နဲ့ update အချိန်" },
-        { command: "ton", description: "TON quote: /ton 5 wallet" },
-        { command: "stars", description: "Stars quote: /stars 100 @user" },
-        { command: "premium", description: "Premium quote: /premium 3" },
-        { command: "help", description: "Features ကြည့်ရန်" },
-      ],
-    });
-    return send(env, chat, r.ok ? "✅ Command menu သတ်မှတ်ပြီးပါပြီ။" : `⚠️ ${esc(r.description)}`);
+    const ok = await setupCommands(env);
+    return send(env, chat, ok ? "✅ Command menu သတ်မှတ်ပြီးပါပြီ။ Input box ဘေးက Menu ခလုတ်မှာ 🔥 Hot wallet ပါပါပြီ။" : "⚠️ Command menu သတ်မှတ်လို့မရပါ။");
   }
   if (text === "🛒 ဝယ်မယ်") return send(env, chat, "ဘာဝယ်ချင်ပါသလဲ?", mainMenu);
   if (text === "📋 စျေးနှုန်း") { const c = await getCfg(env); return sendRich(env, chat, priceRich(c), priceTable(c)); }
-  if (text === "📞 Admin") return send(env, chat, "Admin ကို ဆက်သွယ်ရန်: @your_admin_username");
+  if (text === "📞 Admin") return send(env, chat, `Admin ကို ဆက်သွယ်ရန်: ${esc((await getSettings(env)).contact || "@your_admin_username")}`);
   if (text === "📦 ကျွန်တော့် Order") {
     const os = await listOrders(env, (o) => o.uid === uid);
     return sendRich(env, chat, [rpara("📦 သင့် Order များ", true), ...ordersRich(os)], "📦 <b>သင့် Order များ</b>\n" + ordersTable(os));
@@ -811,7 +1073,7 @@ async function onMessage(env, m) {
     const [, k, v] = text.trim().split(/\s+/);
     return saveRate(env, chat, k, v);
   }
-  if (isAdmin && text === "/hotwallet") {
+  if (isAdmin && (text === "/hotwallet" || text === "🔥 Hot Wallet")) {
     try {
       const list = await walletReport(env);
       const act = list.find((w) => w.active) || list[0];
@@ -880,6 +1142,10 @@ async function onMessage(env, m) {
     if (!/^-?\d{5,}$/.test(gid)) return send(env, chat, "❌ Group ID က ဂဏန်းပဲ ဖြစ်ရပါမယ် (ဥပမာ -1001234567890)။ ပြန်ပို့ပါ။");
     return connectGroup(env, chat, uid, gid);
   }
+  if (st.step === "addadmin" && isAdmin && text) return addAdmin(env, chat, uid, text);
+  if (st.step === "setset" && isAdmin && text) return saveSetting(env, chat, uid, st.key, text.trim());
+  if (st.step === "fragset" && isAdmin && text) { await setState(env, uid, {}); return saveFragment(env, chat, m, text); }
+  if (st.step === "fragtest" && isAdmin && text) { await setState(env, uid, {}); return fragTest(env, chat, text.trim()); }
   if (st.step === "setrate" && isAdmin && text) {
     await setState(env, uid, {});
     return saveRate(env, chat, st.key, text);
@@ -896,7 +1162,19 @@ async function onMessage(env, m) {
     }
     st.step = "pay";
     await setState(env, uid, st);
-    return send(env, chat, `${st.label}\nစျေးနှုန်း: ${st.price}\n\n${PAY_INFO}`);
+    return send(env, chat, addrEcho(st, await payInfo(env)));
+  }
+
+  // wrong address? sending a new one before the screenshot replaces it (and shows it again)
+  if (st.step === "pay" && text && !text.startsWith("/") && (st.product === "ton" || st.product === "stars")) {
+    const t = text.trim();
+    let valid = false;
+    if (st.product === "ton") { try { Address.parse(t); valid = true; } catch {} }
+    else valid = /^@[A-Za-z0-9_]{4,32}$/.test(t);
+    if (!valid) return send(env, chat, "❌ ဒါက address / @username မမှန်ပါ။ ငွေလွှဲပြီးပြီဆိုရင် screenshot (ပုံ) ပို့ပါ။");
+    st.target = t;
+    await setState(env, uid, st);
+    return send(env, chat, "🔄 ပြင်ပြီးပါပြီ။\n" + addrEcho(st, await payInfo(env)));
   }
 
   if (st.step === "pay" && m.photo) {
@@ -907,15 +1185,18 @@ async function onMessage(env, m) {
     await sendCard(env, chat, order, `✅ <b>Order #${id}</b> လက်ခံပြီးပါပြီ။ Admin စစ်ဆေးပြီး ဆောင်ရွက်ပေးပါမယ်။`);
     const fileId = m.photo[m.photo.length - 1].file_id;
     // 1) the payment screenshot  2) the order details as a table card (rich message) with the buttons inside it
-    await api(env, "sendPhoto", { chat_id: env.ADMIN_ID, photo: fileId, caption: `🧾 Order #${id} · payment screenshot` });
-    return sendRich(env, env.ADMIN_ID, adminRich(order), adminCard(order), {
-      reply_markup: {
-        inline_keyboard: [[
-          { text: "✅ Approve", callback_data: `ok:${id}` },
-          { text: "❌ Reject", callback_data: `no:${id}` },
-        ], ...cardRows(order)],
-      },
+    await eachAdmin(env, async (aid) => {
+      await api(env, "sendPhoto", { chat_id: aid, photo: fileId, caption: `🧾 Order #${id} · payment screenshot` });
+      await sendRich(env, aid, adminRich(order), adminCard(order), {
+        reply_markup: {
+          inline_keyboard: [[
+            { text: "✅ Approve", callback_data: `ok:${id}` },
+            { text: "❌ Reject", callback_data: `no:${id}` },
+          ], ...cardRows(order)],
+        },
+      });
     });
+    return;
   }
 
   return send(env, chat, "/start နှိပ်ပြီး ပြန်စပါ။");
@@ -946,7 +1227,7 @@ async function onCallback(env, q) {
       st.target = String(uid); // Premium is gifted to the buyer's own account
       st.step = "pay";
       await setState(env, uid, st);
-      return send(env, chat, `${p.label}\nစျေးနှုန်း: ${st.price}\n(သင့် account ကိုပဲ Premium ပေးပါမယ်)\n\n${PAY_INFO}`);
+      return send(env, chat, `${p.label}\nစျေးနှုန်း: ${st.price}\n(သင့် account ကိုပဲ Premium ပေးပါမယ်)\n\n${await payInfo(env)}`);
     }
     await setState(env, uid, st);
     const ask = a === "stars" ? "Stars လက်ခံမယ့် @username ကို ပို့ပါ:" : "သင့် TON wallet address ကို ပို့ပါ:";
@@ -954,7 +1235,7 @@ async function onCallback(env, q) {
   }
 
   // ---- admin actions ----
-  if (String(uid) !== String(env.ADMIN_ID)) return;
+  if (!(await isAdminId(env, uid))) return;
 
   if (act === "gallow") {
     const r = await api(env, "getChat", { chat_id: a });
@@ -962,6 +1243,23 @@ async function onCallback(env, q) {
     const pr = await postPanel(env, a);
     return send(env, chat, `✅ ခွင့်ပြုပြီးပါပြီ: <b>${esc(r.ok ? r.result.title || "" : a)}</b>${pr.ok ? "" : "\n⚠️ Panel မတင်နိုင်ပါ - Bot ကို group admin လုပ်ပေးပါ"}`);
   }
+  if (act === "fr") {
+    if (a === "set") {
+      await setState(env, uid, { step: "fragset" });
+      return send(env, chat, "🔑 Fragment session စာကို paste လုပ်ပို့ပါ (<code>/setfragment ...</code> ပုံစံ ဒါမှမဟုတ် <code>hash|cookie</code>)။ သင့်စာကို Bot က ချက်ချင်းဖျက်ပါမယ်။");
+    }
+    if (a === "test") {
+      await setState(env, uid, { step: "fragtest" });
+      return send(env, chat, "🧪 စမ်းမယ့် @username ကို ပို့ပါ (quote ကြည့်ရုံ၊ ဘာမှမပေးပါ)။");
+    }
+    if (a === "help") return fragHelp(env, chat);
+    if (a === "clear") {
+      await env.DB.delete("fragment");
+      return send(env, chat, "🗑 Fragment session ဖျက်ပြီးပါပြီ။");
+    }
+    return;
+  }
+  if (act === "adel") return removeAdmin(env, chat, uid, a);
   if (act === "gdisc") {
     const had = await blockGroup(env, a);
     return send(env, chat, had ? `⛔ Disconnect လုပ်ပြီးပါပြီ: <code>${esc(a)}</code>` : "ဒီ group က Connect မလုပ်ထားပါ။");
@@ -980,7 +1278,20 @@ async function onCallback(env, q) {
   const order = await env.DB.get(`ord:${b || a}`, "json");
   if (!order) return;
 
+  if (act === "fno") {
+    await env.DB.delete(`fq:${order.id}`);
+    return send(env, chat, `❌ Order #${order.id} Fragment quote ကို ပယ်ဖျက်ပါပြီ။ Approve ပြန်နှိပ်ရင် quote အသစ်ရပါမယ်။`);
+  }
+  if (act === "fpay") {
+    if (order.status !== "pending") return send(env, chat, `Order #${order.id} ကို ကိုင်ပြီးသားပါ (${order.status})`);
+    const fq = await env.DB.get(`fq:${order.id}`, "json");
+    if (!fq) return send(env, chat, "⏳ Quote သက်တမ်းကုန်ပါပြီ။ Order ရဲ့ Approve ကို ပြန်နှိပ်ပါ။");
+    return fragmentFulfil(env, chat, q, order, fq);
+  }
+
   if (act === "no") {
+    if (["done", "sending", "rejected"].includes(order.status))
+      return send(env, chat, `Order #${order.id} ကို ကိုင်ပြီးသားပါ (${order.status})`);
     order.status = "rejected";
     await env.DB.put(`ord:${order.id}`, JSON.stringify(order));
     await sendCard(env, order.uid, order, `❌ <b>Order #${order.id}</b> ကို ငြင်းပယ်လိုက်ပါတယ်။ Admin ကို ဆက်သွယ်ပါ။`);
@@ -1028,6 +1339,25 @@ async function onCallback(env, q) {
       await touchPins(env);
       return refreshCard(env, q, order);
     }
+    // Stars via Fragment: quote, then pay + deliver automatically (a safety rule can still ask the admin to tap ✅ Pay)
+    if (order.product === "stars" && (await fragConfig(env))) {
+      let fq = null;
+      try {
+        fq = await fragmentQuote(env, order);
+        await env.DB.put(`fq:${order.id}`, JSON.stringify(fq), { expirationTtl: 900 });
+      } catch (e) {
+        fq = null; // nothing was paid yet -> safe to fall back to the manual flow below
+        await send(env, chat, `⚠️ Fragment auto မရပါ: ${esc(e.message)}\nManual နည်းနဲ့ ဆက်သွားပါမယ်။ (cookie/hash သက်တမ်းကုန်နေနိုင်ပါတယ်)`);
+      }
+      if (fq) {
+        const why = fragAutoBlock(env, await getCfg(env), order, fq);
+        if (why) {
+          await send(env, chat, `⏸ Auto မပို့သေးပါ: ${esc(why)}\nစစ်ပြီးမှ ✅ Pay နှိပ်ပါ။`);
+          return fragQuoteCard(env, chat, order, fq, true);
+        }
+        return fragmentFulfil(env, chat, q, order, fq);
+      }
+    }
     // Stars / TON: fulfil manually (Fragment / your wallet), then press Done
     order.status = "approved";
     await env.DB.put(`ord:${order.id}`, JSON.stringify(order));
@@ -1039,9 +1369,12 @@ async function onCallback(env, q) {
   }
 
   if (act === "done") {
+    if (order.status === "done" || order.status === "rejected")
+      return send(env, chat, `Order #${order.id} ကို ကိုင်ပြီးသားပါ (${order.status})`);
     order.status = "done";
     await env.DB.put(`ord:${order.id}`, JSON.stringify(order));
-    await sendCard(env, order.uid, order, `🎉 <b>Order #${order.id}</b> ပို့ပြီးပါပြီ!`);
+    if (order.product === "stars") await send(env, order.uid, starReceipt(order, await getSettings(env)));
+    else await sendCard(env, order.uid, order, `🎉 <b>Order #${order.id}</b> ပို့ပြီးပါပြီ!`);
     return refreshCard(env, q, order);
   }
 }
@@ -1127,5 +1460,219 @@ async function sendTon(env, to, amountTon, comment) {
   for (let i = 0; i < 20; i++) {
     await new Promise((r) => setTimeout(r, 1500));
     if ((await contract.getSeqno()) > seqno) return;
+  }
+}
+
+
+// ---------- Stars via Fragment (UNOFFICIAL web API) ----------
+// Telegram's Bot API cannot send Stars to a user, so Stars are bought on fragment.com (paid in TON from the hot wallet).
+// Needs the Fragment web session of an account whose connected wallet is THIS hot wallet:
+//   FRAGMENT_COOKIE = Cookie header of a logged-in fragment.com request, FRAGMENT_HASH = the "hash" in its /api?hash=... URL.
+// Cookies expire; when Fragment refuses, the bot falls back to the manual Done flow, so orders are never blocked.
+// Config comes from the bot itself (/setfragment, stored in KV - no laptop / secrets needed) or from the secrets above.
+async function fragConfig(env) {
+  const c = await env.DB.get("fragment", "json");
+  if (c && c.cookie && c.hash) return c;
+  return env.FRAGMENT_COOKIE && env.FRAGMENT_HASH ? { cookie: env.FRAGMENT_COOKIE, hash: env.FRAGMENT_HASH } : null;
+}
+// Run this on fragment.com/stars/buy (logged in): it copies the "/setfragment ..." message for you.
+const FRAG_BOOKMARKLET = String.raw`javascript:(async()=>{var h=(document.documentElement.innerHTML.match(/\/api\?hash=([0-9a-f]+)/)||[])[1];var c=document.cookie;if(!h){alert('hash not found - open fragment.com/stars/buy while logged in');return;}if(c.indexOf('stel_')<0){alert('cookies are hidden (HttpOnly) - this way does not work');return;}var t='/setfragment '+h+'|'+c;try{await navigator.clipboard.writeText(t);alert('Copied - paste it in the bot chat');}catch(e){prompt('Copy this and send it to the bot',t);}})()`;
+
+async function fragRpc(env, method, params) {
+  const cfg = await fragConfig(env);
+  if (!cfg) throw new Error("Fragment session မထည့်ရသေးပါ (/fragsetup)");
+  const r = await fetch(`https://fragment.com/api?hash=${encodeURIComponent(cfg.hash)}`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
+      accept: "application/json, text/javascript, */*; q=0.01",
+      "x-requested-with": "XMLHttpRequest",
+      origin: "https://fragment.com",
+      referer: "https://fragment.com/stars/buy",
+      "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+      cookie: cfg.cookie,
+    },
+    body: new URLSearchParams({ method, ...params }).toString(),
+  });
+  let j;
+  try { j = await r.json(); } catch { throw new Error(`Fragment ဖြေချက် မဖတ်နိုင်ပါ (HTTP ${r.status}) - cookie/hash မှားနေ (သို့) သက်တမ်းကုန်နေနိုင်`); }
+  if (!j || j.error || j.ok === false) throw new Error(String((j && j.error) || "Fragment error"));
+  return j;
+}
+
+// Steps 1-3 only (find recipient, create request, get the payment quote). Nothing is paid here.
+async function fragmentQuote(env, order) {
+  const username = String(order.target).replace(/^@/, "");
+  const qty = Number(order.qty);
+  const found = await fragRpc(env, "searchStarsRecipient", { query: username, quantity: String(qty) });
+  const rec = found.found && found.found.recipient;
+  if (!rec) throw new Error("Fragment မှာ ဒီ username ကို ရှာမတွေ့ပါ");
+  const init = await fragRpc(env, "initBuyStarsRequest", { recipient: rec, quantity: String(qty) });
+  if (!init.req_id) throw new Error("Fragment request id မရပါ");
+  const { key, wallet } = await getWallet(env);
+  const account = {
+    address: wallet.address.toRawString(),
+    chain: "-239",
+    walletStateInit: beginCell().store(storeStateInit(wallet.init)).endCell().toBoc().toString("base64"),
+    publicKey: Buffer.from(key.publicKey).toString("hex"),
+  };
+  const device = { platform: "iphone", appName: "Tonkeeper", appVersion: "5.0.14", maxProtocolVersion: 2, features: ["SendTransaction", { name: "SendTransaction", maxMessages: 4 }] };
+  const link = await fragRpc(env, "getBuyStarsLink", {
+    id: init.req_id, transaction: "1", show_sender: "0", account: JSON.stringify(account), device: JSON.stringify(device),
+  });
+  const tx = link.transaction;
+  const msg = tx && tx.messages && tx.messages[0];
+  if (!msg || !msg.address || !msg.amount || !msg.payload) throw new Error("Fragment payment quote မရပါ (Fragment ထဲမှာ hot wallet ကို Connect လုပ်ထားလား စစ်ပါ)");
+  return {
+    reqId: init.req_id, username, qty,
+    name: (found.found && found.found.name) || "",
+    address: msg.address, nano: String(BigInt(msg.amount)), payload: msg.payload,
+    validUntil: Number(tx.validUntil || tx.valid_until || 0),
+  };
+}
+
+// Quote card for the admin: who gets the Stars, exact TON cost, rough profit. withPay=false -> test only.
+async function fragQuoteCard(env, chat, o, fq, withPay) {
+  const cfg = await getCfg(env);
+  const tonCost = fromNano(fq.nano);
+  const rows = [
+    ["Item", `${fq.qty} Stars`],
+    ["To", `@${fq.username}` + (fq.name ? ` (${fq.name})` : "")],
+    ["Fragment", tonCost + " TON"],
+  ];
+  if (cfg.ton) rows.push(["≈ Cost", Math.round(Number(tonCost) * cfg.ton).toLocaleString("en-US") + " MMK"]);
+  if (o) {
+    rows.push(["Customer", o.price.replace("ကျပ် ", "") + " MMK"]);
+    const paid = Number(String(o.price).replace(/[^\d]/g, ""));
+    if (cfg.ton && paid) rows.push(["≈ Profit", (paid - Math.round(Number(tonCost) * cfg.ton)).toLocaleString("en-US") + " MMK"]);
+  }
+  rows.push(["Note", withPay ? "✅ Pay နှိပ်မှ ပို့မယ်" : "Test only - ဘာမှမပေးပါ"]);
+  const head = withPay ? `⭐ Order #${o.id} - Fragment quote` : "⭐ Fragment test quote";
+  const kb = withPay ? { reply_markup: { inline_keyboard: [[{ text: `✅ Pay ${tonCost} TON`, callback_data: `fpay:${o.id}` }, { text: "❌ Cancel", callback_data: `fno:${o.id}` }]] } } : {};
+  return sendRich(env, chat, [rpara(head, true), rtable(["Field", "Details"], rows)],
+    `<b>${esc(head)}</b>\n<pre>` + rows.map(([k, v]) => k.padEnd(9) + ": " + esc(v)).join("\n") + "</pre>", kb);
+}
+
+// Step 4: pay Fragment's quote from the hot wallet (destination + payload come from Fragment).
+async function sendFragmentPayment(env, fq) {
+  let msg;
+  try {
+    msg = internal({ to: Address.parse(fq.address), value: BigInt(fq.nano), bounce: true, body: Cell.fromBase64(fq.payload) });
+  } catch (e) {
+    const err = new Error("Fragment payment data မှားနေပါတယ်: " + e.message);
+    err.safe = true;
+    throw err;
+  }
+  const { key, contract } = await getWallet(env);
+  const value = BigInt(fq.nano);
+  const bal = await contract.getBalance();
+  if (bal < value + toNano("0.05")) {
+    const err = new Error(`Hot wallet balance မလုံလောက်ပါ (${fromNano(bal)} TON၊ လိုအပ်: ${fromNano(value)} TON + fee)`);
+    err.safe = true;
+    throw err;
+  }
+  const seqno = await contract.getSeqno();
+  await contract.sendTransfer({ secretKey: key.secretKey, seqno, sendMode: SendMode.PAY_GAS_SEPARATELY + SendMode.IGNORE_ERRORS, messages: [msg] });
+  let sent = false;
+  for (let i = 0; i < 20; i++) {
+    await new Promise((r) => setTimeout(r, 1500));
+    if ((await contract.getSeqno()) > seqno) { sent = true; break; }
+  }
+  let after = null;
+  if (sent) {
+    try {
+      if (!env.TONCENTER_KEY) await new Promise((r) => setTimeout(r, 1200)); // toncenter without a key: 1 request/second
+      after = await contract.getBalance();
+    } catch {}
+  }
+  return { before: bal, after };
+}
+
+// When to NOT pay automatically. Optional secrets: FRAGMENT_MAX_TON (max TON per order), FRAGMENT_CONFIRM=1 (always ask first).
+// If the TON rate (⚙️ Rate) is set, an order whose Fragment cost is higher than what the customer paid is also held back.
+function fragAutoBlock(env, cfg, o, fq) {
+  if (String(env.FRAGMENT_CONFIRM || "") === "1") return "FRAGMENT_CONFIRM=1 - Pay ကို ကိုယ်တိုင်နှိပ်ရန် သတ်မှတ်ထားပါတယ်";
+  const cost = Number(fromNano(fq.nano));
+  const max = Number(env.FRAGMENT_MAX_TON) || 0;
+  if (max && cost > max) return `Fragment cost ${cost} TON က ကန့်သတ်ချက် ${max} TON ကျော်နေပါတယ်`;
+  const paid = Number(String(o.price).replace(/[^\d]/g, ""));
+  if (cfg.ton && paid && cost * cfg.ton > paid)
+    return `Fragment cost (≈ ${Math.round(cost * cfg.ton).toLocaleString("en-US")} MMK) က customer ပေးတဲ့ ${paid.toLocaleString("en-US")} MMK ထက် များနေပါတယ် (ရှုံးမယ်)`;
+  return "";
+}
+
+// Pay Fragment's quote from the hot wallet and tell the customer. The order is locked ("sending") first so it can never be paid twice.
+async function fragmentFulfil(env, chat, q, order, fq) {
+  if (fq.validUntil && fq.validUntil < Math.floor(Date.now() / 1000) + 20) {
+    await env.DB.delete(`fq:${order.id}`);
+    return send(env, chat, "⏳ Fragment quote သက်တမ်းကုန်တော့မှာပါ။ Order ရဲ့ Approve ပြန်နှိပ်ပြီး quote အသစ်ယူပါ။");
+  }
+  order.status = "sending";
+  await env.DB.put(`ord:${order.id}`, JSON.stringify(order));
+  let pay;
+  try {
+    pay = await sendFragmentPayment(env, fq);
+  } catch (e) {
+    order.status = e.safe ? "pending" : "check";
+    await env.DB.put(`ord:${order.id}`, JSON.stringify(order));
+    if (!e.safe) {
+      await env.DB.delete(`fq:${order.id}`);
+      return send(env, chat, `⚠️ TON ပို့ရာမှာ error: ${esc(e.message)}\n⚠️ ပြန်မပို့ခင် tonviewer.com မှာ hot wallet ရဲ့ transaction ကို အရင်စစ်ပါ (ထပ်ပို့မိမှာ စိုးလို့ ပိတ်ထားပါတယ်)။`);
+    }
+    await send(env, chat, `⚠️ ${esc(e.message)}\nပြင်ပြီး ✅ Pay ပြန်နှိပ်ပါ (quote သက်တမ်းမကုန်သေးရင်)။`);
+    return fragQuoteCard(env, chat, order, fq, true);
+  }
+  await env.DB.delete(`fq:${order.id}`);
+  order.status = "done";
+  await env.DB.put(`ord:${order.id}`, JSON.stringify(order));
+  const stg = await getSettings(env);
+  const { wallet } = await getWallet(env);
+  const tv = [{ text: "🔍 View on Ton Viewer", url: `https://tonviewer.com/${wallet.address.toString({ bounceable: false })}` }];
+  await send(env, order.uid, starReceipt(order, stg, { name: fq.name }), { reply_markup: { inline_keyboard: [tv] } });
+  await touchPins(env);
+  await send(env, chat, starReceipt(order, stg, { name: fq.name, nano: fq.nano, admin: true, before: ton4(pay.before), after: pay.after != null ? ton4(pay.after) : "?" }), { reply_markup: { inline_keyboard: [tv] } });
+  return refreshCard(env, q, order);
+}
+
+// ---------- Fragment menu (inline buttons, used by ⭐ Fragment in Settings) ----------
+async function fragMenu(env, chat) {
+  const c = await env.DB.get("fragment", "json");
+  const on = !!(await fragConfig(env));
+  const status = on ? (c ? `✅ ထည့်ထားပြီး (${stamp(c.at)})` : "✅ secret နဲ့ ထည့်ထားပြီး") : "❌ မထည့်ရသေးပါ";
+  return send(env, chat, `⭐ <b>Fragment (Stars auto)</b>\nStatus: ${status}\nထည့်ထားမှ Approve နှိပ်တာနဲ့ Stars ကို auto ပို့ပါမယ်။`, {
+    reply_markup: { inline_keyboard: [
+      [{ text: "🔑 Session ထည့်မယ်", callback_data: "fr:set" }, { text: "🧪 စမ်းမယ်", callback_data: "fr:test" }],
+      [{ text: "📖 လမ်းညွှန်", callback_data: "fr:help" }, { text: "🗑 ဖျက်မယ်", callback_data: "fr:clear" }],
+    ] },
+  });
+}
+async function fragHelp(env, chat) {
+  await send(env, chat,
+    "⭐ <b>Fragment session ထည့်နည်း (ဖုန်းနဲ့)</b>\n" +
+    "1) Browser မှာ fragment.com/stars/buy ကို Telegram နဲ့ login ဝင်ပြီး Hot wallet ကို Connect လုပ်ပါ\n" +
+    "2) Address bar ကိုနှိပ်ပြီး <code>javascript:</code> ကို ကိုယ်တိုင်ရိုက်၊ အောက်ကစာကို ကူးပြီး ကပ်ပါ (Chrome က paste လုပ်ရင် ရှေ့က javascript: ကို ဖျက်တတ်လို့) → Go\n" +
+    "3) Copy ပြီးပါပြီ ပေါ်ရင် ⭐ Fragment → 🔑 Session ထည့်မယ် ကိုနှိပ်ပြီး paste လုပ်ပို့ပါ (Bot က သင့်စာကို ချက်ချင်းဖျက်ပါမယ်)\n" +
+    "4) 🧪 စမ်းမယ် နဲ့ စမ်းကြည့်ပါ");
+  return send(env, chat, `<code>${esc(FRAG_BOOKMARKLET)}</code>`);
+}
+async function saveFragment(env, chat, m, raw) {
+  const body = String(raw).replace(/^\/setfragment(?:@\w+)?\s*/, "");
+  api(env, "deleteMessage", { chat_id: chat, message_id: m.message_id }).catch(() => {}); // the cookie must not stay in the chat
+  const i = body.indexOf("|");
+  const hash = i > 0 ? body.slice(0, i).trim() : "";
+  const cookie = i > 0 ? body.slice(i + 1).trim() : "";
+  if (!/^[0-9a-f]{8,64}$/i.test(hash) || cookie.indexOf("stel_") < 0)
+    return send(env, chat, "❌ ပုံစံမမှန်ပါ။ ⭐ Fragment → 📖 လမ်းညွှန် အတိုင်း ပြန်လုပ်ပါ။");
+  await env.DB.put("fragment", JSON.stringify({ hash, cookie, at: Date.now() }));
+  return send(env, chat, "✅ Fragment session သိမ်းပြီးပါပြီ (သင့်စာကို chat ထဲက ဖျက်ပြီးပါပြီ)။ ⭐ Fragment → 🧪 စမ်းမယ် နဲ့ စမ်းကြည့်ပါ။");
+}
+async function fragTest(env, chat, un) {
+  if (!(await fragConfig(env))) return send(env, chat, "⚠️ Fragment session မထည့်ရသေးပါ။ ⭐ Fragment ခလုတ်ကနေ ထည့်ပါ။");
+  if (!un || !/^@?[A-Za-z0-9_]{4,32}$/.test(un)) return send(env, chat, "❌ @username မှန်မှန် ပို့ပါ။");
+  try {
+    const fq = await fragmentQuote(env, { target: un, qty: 50 });
+    return fragQuoteCard(env, chat, null, fq, false);
+  } catch (e) {
+    return send(env, chat, `⚠️ ${esc(e.message)}`);
   }
 }
