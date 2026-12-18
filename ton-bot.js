@@ -56,6 +56,26 @@ const send = (env, chat_id, text, extra = {}) =>
 
 const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
+// ---------- rich (table grid) messages ----------
+// Every list below is sent as a native Telegram table (same look as /hotwallet). If Telegram refuses the rich
+// message, the old <pre> text version is sent instead, so nothing is ever lost.
+const rpara = (t, bold) => ({ type: "paragraph", text: bold ? { type: "bold", text: String(t) } : String(t) });
+const rcell = (t, h) => ({ text: String(t), align: "left", valign: "middle", ...(h ? { is_header: true } : {}) });
+const rtable = (heads, rows) => ({ type: "table", is_bordered: true, is_compact: true, cells: [heads.map((h) => rcell(h, true)), ...rows.map((r) => r.map((c) => rcell(c)))] });
+const rbuttons = (rows) => (rows || []).filter((r) => Array.isArray(r) && r.length).map((row) => ({ type: "buttons", align: "center", buttons: row }));
+const plain = (h) => String(h).replace(/<[^>]+>/g, "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+async function sendRich(env, chat_id, blocks, classic, extra = {}) {
+  const rows = extra.reply_markup && extra.reply_markup.inline_keyboard;
+  if (!extra.reply_markup || rows) {
+    try {
+      const r = await api(env, "sendRichMessage", { chat_id, rich_message: { blocks: [...blocks, ...rbuttons(rows)] } });
+      if (r && r.ok) return r;
+      console.error("rich send failed, classic fallback", JSON.stringify(r || null).slice(0, 200));
+    } catch (e) { console.error("rich send error", e); }
+  }
+  return send(env, chat_id, classic, extra);
+}
+
 // ---------- compact receipt (max ~28 chars wide so it never wraps on a phone) ----------
 const shortAddr = (s) => (s.length > 18 ? s.slice(0, 6) + "..." + s.slice(-6) : s);
 const itemName = (o) =>
@@ -77,14 +97,23 @@ const adminCard = (o) =>
 const userCard = (o, head) => `${head}\n` + receiptTable(o);
 
 // Edit the admin's original message in place (new status, buttons removed)
-const refreshCard = (env, q, o) => {
-  const photo = !!q.message.photo;
+const refreshCard = async (env, q, o) => {
+  const photo = !!q.message.photo; // cards made before the table version are photo captions (no table possible there)
+  if (!photo) {
+    const r = await api(env, "editMessageText", {
+      chat_id: q.message.chat.id,
+      message_id: q.message.message_id,
+      rich_message: { blocks: [...adminRich(o), ...rbuttons(cardRows(o))] },
+    });
+    if (r && (r.ok || /not modified/i.test(r.description || ""))) return r;
+    console.error("rich card edit failed, classic fallback", JSON.stringify(r || null).slice(0, 200));
+  }
   return api(env, photo ? "editMessageCaption" : "editMessageText", {
     chat_id: q.message.chat.id,
     message_id: q.message.message_id,
     [photo ? "caption" : "text"]: adminCard(o),
     parse_mode: "HTML",
-    reply_markup: { inline_keyboard: [] },
+    reply_markup: { inline_keyboard: cardRows(o) },
   });
 };
 
@@ -113,10 +142,9 @@ const userKb = {
 const adminKb = {
   reply_markup: {
     keyboard: [
-      [{ text: "🛒 ဝယ်မယ်" }, { text: "📋 စျေးနှုန်း" }],
-      [{ text: "💰 Star Balance" }, { text: "🧾 Pending" }],
+      [{ text: "📋 စျေးနှုန်း" }, { text: "💰 Star Balance" }],
       [{ text: "⚙️ Rate သတ်မှတ်" }, { text: "📌 Pin Update" }],
-      [{ text: "ℹ️ Features" }, { text: "👥 Group Panel" }],
+      [{ text: "ℹ️ Features" }, { text: "🔗 Connect" }],
     ],
     resize_keyboard: true,
     is_persistent: true,
@@ -148,6 +176,60 @@ const stamp = (ts = Date.now()) =>
 // "latest time": when the admin last changed a rate
 const latestLine = (cfg) => `🕒 Rate update: ${cfg.updated ? stamp(cfg.updated) : "-"}`;
 
+const pkgName = (p) => (p.months ? `Premium ${p.months}m` : p.label.replace(/[^\x20-\x7E]/g, "").trim());
+const priceRich = (cfg) => {
+  const sec = (title, kind) => [
+    rpara(title, true),
+    rtable(["Package", "Price"], PRICES[kind].map((p) => { const n = quote(cfg, kind, p); return [pkgName(p), n ? n.toLocaleString("en-US") + " MMK" : "-"]; })),
+  ];
+  return [
+    rpara("📋 စျေးနှုန်းစာရင်း", true),
+    ...sec("⭐ Stars", "stars"), ...sec("💎 TON", "ton"), ...sec("👑 Premium", "premium"),
+    rpara(latestLine(cfg)),
+    { type: "details", summary: "ℹ️ ငွေပေးချေပုံ", blocks: [rpara("ငွေပေးချေပြီး screenshot ပို့ရင် Admin က စစ်ဆေးပြီး ပို့ပေးပါမယ်။ ပုံမှန် 5-30 မိနစ်အတွင်း ရပါမယ်။")] },
+  ];
+};
+const rateRows = (cfg) => {
+  const v = (n) => (n ? n.toLocaleString("en-US") + " MMK" : "not set");
+  return [["1 Star", v(cfg.star)], ["1 TON", v(cfg.ton)], ["Prem 3m", v(cfg.p3)], ["Prem 6m", v(cfg.p6)], ["Prem 12m", v(cfg.p12)]];
+};
+const rateRich = (cfg, title) => [rpara(title, true), rtable(["Item", "Rate"], rateRows(cfg)), rpara(latestLine(cfg))];
+const ordersRich = (os) => (os.length ? [rtable(["#", "Item", "Status"], os.map((o) => [`#${o.id}`, o.product, STATUS[o.status] || o.status]))] : [rpara("မရှိသေးပါ")]);
+const receiptRows = (o) => [
+  ["Item", itemName(o)],
+  ["Price", o.price.replace("ကျပ် ", "") + " MMK"],
+  ["User", o.username ? "@" + o.username : String(o.uid)],
+  ["To", o.product === "premium" ? "own account" : shortAddr(o.target)],
+  ["Status", STATUS[o.status] || o.status],
+];
+const receiptRich = (o, head) => [rpara(plain(head)), rtable([`Order #${o.id}`, ""], receiptRows(o))];
+// "Show On TonViewer" (TON orders only) + "Copy Address" buttons that sit INSIDE the order message
+const tonviewerRow = (o) => (o.product === "ton" && o.target ? [{ text: "🔍 Show On TonViewer", url: `https://tonviewer.com/${encodeURIComponent(o.target)}` }] : null);
+function cardRows(o) {
+  const rows = [];
+  const tv = tonviewerRow(o);
+  if (tv) rows.push(tv);
+  if (o.product !== "premium" && o.target) rows.push([{ text: "📋 Copy Address", copy_text: { text: String(o.target) } }]);
+  return rows;
+}
+// Admin order details as a table grid (full wallet address, order time, status)
+const adminRich = (o) => {
+  const placed = parseInt(o.id, 36);
+  const rows = [
+    ["Item", itemName(o)],
+    ["Price", o.price.replace("ကျပ် ", "") + " MMK"],
+    ["User", o.username ? "@" + o.username : String(o.uid)],
+    ["Wallet", o.product === "premium" ? "own account" : String(o.target)],
+    ...(Number.isFinite(placed) && placed > 1e12 ? [["Placed", stamp(placed)]] : []),
+    ["Status", STATUS[o.status] || o.status],
+  ];
+  return [rpara(`🧾 Order #${o.id}`, true), rtable(["Field", "Details"], rows)];
+};
+const sendCard = (env, chat, o, head) => {
+  const tv = tonviewerRow(o);
+  return sendRich(env, chat, receiptRich(o, head), userCard(o, head), tv ? { reply_markup: { inline_keyboard: [tv] } } : {});
+};
+
 const rateTable = (cfg) => {
   const v = (n) => (n ? n.toLocaleString("en-US") + " MMK" : "not set");
   const rows = [["1 Star", v(cfg.star)], ["1 TON", v(cfg.ton)], ["Prem 3m", v(cfg.p3)], ["Prem 6m", v(cfg.p6)], ["Prem 12m", v(cfg.p12)]];
@@ -162,24 +244,40 @@ async function adminDash(env, cfg) {
   if (env.TON_MNEMONIC) {
     try {
       const { contract } = await getWallet(env);
-      ton = Number(fromNano(await contract.getBalance())).toFixed(2) + " TON";
+      ton = fromNano(await contract.getBalance()).replace(/(\.\d{3})\d+$/, "$1") + " TON"; // 3 decimals, never rounded up
     } catch {}
   }
-  return `📌 <b>Balance & Rate</b>\n<pre>Bot Stars  : ${stars}\nHot wallet : ${ton}</pre>\n⚙️ <b>MMK Rate</b>\n${rateTable(cfg)}\n${latestLine(cfg)}\n🔄 Checked ${stamp()}`;
+  const text = `📌 <b>Balance & Rate</b>\n<pre>Bot Stars  : ${stars}\nHot wallet : ${ton}</pre>\n⚙️ <b>MMK Rate</b>\n${rateTable(cfg)}\n${latestLine(cfg)}\n🔄 Checked ${stamp()}`;
+  const blocks = [
+    rpara("📌 Balance & Rate", true),
+    rtable(["Item", "Value"], [["Bot Stars", stars], ["Hot wallet", ton]]),
+    rpara("⚙️ MMK Rate", true),
+    rtable(["Item", "Rate"], rateRows(cfg)),
+    rpara(latestLine(cfg)),
+    rpara("🔄 Checked " + stamp()),
+  ];
+  return { text, blocks };
 }
 // Customer pin (channel): price list only
-const customerDash = (cfg) => priceTable(cfg);
+const customerDash = (cfg) => ({ text: priceTable(cfg), blocks: priceRich(cfg) });
 
 // Edit the pinned message in place; if it was deleted, send + pin a new one
-async function upsertPin(env, key, chat_id, text) {
+async function upsertPin(env, key, chat_id, p) {
+  const text = typeof p === "string" ? p : p.text;
+  const blocks = typeof p === "string" ? null : p.blocks;
   const saved = await env.DB.get(`pin:${key}`, "json");
   if (saved) {
-    const r = await api(env, "editMessageText", { chat_id, message_id: saved.message_id, text, parse_mode: "HTML" });
+    const r = blocks
+      ? await api(env, "editMessageText", { chat_id, message_id: saved.message_id, rich_message: { blocks } })
+      : await api(env, "editMessageText", { chat_id, message_id: saved.message_id, text, parse_mode: "HTML" });
     if (r.ok || /not modified/i.test(r.description || "")) return;
   }
-  const s = await api(env, "sendMessage", { chat_id, text, parse_mode: "HTML", disable_notification: true });
+  // first time as a table (the old pin was a plain text message) or the pin was deleted: send a new one and pin it
+  let s = blocks ? await api(env, "sendRichMessage", { chat_id, rich_message: { blocks }, disable_notification: true }) : null;
+  if (!s || !s.ok) s = await api(env, "sendMessage", { chat_id, text, parse_mode: "HTML", disable_notification: true });
   if (!s.ok) return;
   await api(env, "pinChatMessage", { chat_id, message_id: s.result.message_id, disable_notification: true });
+  if (saved) await api(env, "deleteMessage", { chat_id, message_id: saved.message_id }); // remove the old text pin
   await env.DB.put(`pin:${key}`, JSON.stringify({ message_id: s.result.message_id }));
 }
 async function refreshPins(env) {
@@ -197,15 +295,16 @@ const featuresText = (isAdmin) =>
   "📦 <b>Order</b> - မိမိ order နဲ့ status ကြည့်\n" +
   "🧾 <b>Receipt</b> - Status ပြောင်းတိုင်း table receipt ရ\n" +
   "📞 <b>Admin</b> - ဆက်သွယ်ရန်\n\n" +
-  "👥 <b>Group မှာသုံးရန်</b> (bot ကို group ထဲထည့်ရုံ)\n" +
-  "Panel ပေါ်လာပါမယ်: ⭐ Stars · 💎 TON · 👑 Premium ခလုတ်နှိပ် → ပမာဏရွေး (TON ဆိုရင် wallet ကို Reply လုပ်ပို့)\n" +
-  "Quote မှာ MMK စျေး + rate update အချိန်ပါ။ 💳 Order ခလုတ်နှိပ်ပြီး bot ထဲမှာ ငွေပေးချေပါ။" +
+  "👥 <b>Group မှာ</b>: 📋 စျေးနှုန်း / 📈 Rate ကြည့်လို့ရပါတယ်။ ဝယ်ချင်ရင် ဒီ bot ထဲမှာ 🛒 ဝယ်မယ် နှိပ်ပါ။" +
   (isAdmin
     ? "\n\n🔐 <b>Admin</b>\n" +
       "💰 Star Balance · 🧾 Pending order\n" +
       "⚙️ Rate သတ်မှတ် (<code>/setrate star 112</code>) - စျေးအားလုံး auto ပြောင်း\n" +
       "📌 Pin Update - Star/TON balance + rate pin (၁၀ မိနစ်တစ်ခါ auto)\n" +
-      "👥 Group Panel - group ထဲ ခလုတ် panel ပြန်တင်\n" +
+      "🔗 Connect - Group ID ထည့်ပြီး group ချိတ်၊ panel ပြန်တင်၊ ဖြုတ်\n" +
+      "💎 TON ဝယ်/ပို့: <code>5 UQ...wallet</code> (amount + wallet address) → Hot wallet ကနေ ပို့ပြီး order status ပြ\n" +
+      "🔐 Group ခွင့်ပြု: group ထဲမှာ <code>/allowgroup</code> (သို့) ဒီမှာ <code>/allowgroup &lt;id&gt;</code> · <code>/removegroup</code> · <code>/groups</code>\n" +
+      "🔐 Group ထဲမှာ Admin ပဲ: <code>/shop</code> (quote ခလုတ်) · <code>/ton 5 UQ..</code> · <code>5 UQ..</code> (TON တန်းပို့) · member message ကို Reply လုပ်ရင် သူ့အတွက် quote\n" +
       "✅ Approve → Premium auto gift၊ TON auto send၊ Stars manual\n" +
       "💎 TON တန်းပို့: <code>5 UQ...address</code> (ပမာဏ + address ပို့ရုံ)\n" +
       "<code>/hotwallet</code> · <code>/balance</code> · <code>/setup</code> (command menu)"
@@ -247,23 +346,47 @@ const mention = (u) => `<a href="tg://user?id=${u.id}">${esc(u.first_name || "Us
 const isNum = (a) => /^\d+([.,]\d{1,2})?$/.test(a || "");
 const money = (n) => n.toLocaleString("en-US");
 
+// The pinned group panel is PUBLIC: price viewing only. Quotes / TON sending are Admin-only (/shop buttons or commands).
 const panelKb = {
-  inline_keyboard: [
-    [{ text: "⭐ Stars", callback_data: "g:stars" }, { text: "💎 TON", callback_data: "g:ton" }, { text: "👑 Premium", callback_data: "g:prem" }],
-    [{ text: "📋 စျေးနှုန်း", callback_data: "g:price" }, { text: "📈 Rate", callback_data: "g:rate" }, { text: "ℹ️ Features", callback_data: "g:help" }],
-  ],
+  inline_keyboard: [[{ text: "📋 စျေးနှုန်း", callback_data: "g:price" }, { text: "📈 Rate", callback_data: "g:rate" }]],
+};
+const shopKb = {
+  inline_keyboard: [[{ text: "⭐ Stars", callback_data: "g:stars" }, { text: "💎 TON", callback_data: "g:ton" }, { text: "👑 Premium", callback_data: "g:prem" }]],
 };
 async function postPanel(env, chat) {
-  const r = await send(env, chat, "🛒 <b>Stars · TON · Premium Shop</b>\nလိုချင်တာကို ခလုတ်နှိပ်ပါ 👇", { reply_markup: panelKb });
+  const r = await send(env, chat, "📋 <b>Stars · TON · Premium</b>\nစျေးနှုန်းကြည့်ရန် ခလုတ်နှိပ်ပါ 👇", { reply_markup: panelKb });
   if (r.ok) await api(env, "pinChatMessage", { chat_id: chat, message_id: r.result.message_id, disable_notification: true });
   return r;
 }
-async function rememberGroup(env, chat) {
-  const g = (await env.DB.get("groups", "json")) || {};
-  if (g[chat.id]) return;
-  g[chat.id] = chat.title || String(chat.id);
-  await env.DB.put("groups", JSON.stringify(g));
+const postShop = (env, chat) => send(env, chat, "🔐 <b>Admin</b> - quote ထုတ်ရန်:", { reply_markup: shopKb });
+
+// ---- Allowed groups: the bot only works in a group whose ID the Admin has allowed ----
+// Add:  /allowgroup  (typed by the Admin inside the group)  or  /allowgroup <id>  (in the bot's private chat)
+// Remove: /removegroup  or  /removegroup <id>.  List: /groups.  Optional secret ALLOWED_GROUP_IDS="-100123,-100456" also works.
+async function allowedGroups(env) {
+  const g = (await env.DB.get("allowedgroups", "json")) || {};
+  String(env.ALLOWED_GROUP_IDS || "").split(/[\s,]+/).filter(Boolean).forEach((id) => { if (!g[id]) g[id] = "(ALLOWED_GROUP_IDS)"; });
+  return g;
 }
+const groupAllowed = async (env, id) => !!(await allowedGroups(env))[String(id)];
+async function allowGroup(env, id, title) {
+  const g = (await env.DB.get("allowedgroups", "json")) || {};
+  g[String(id)] = title || String(id);
+  await env.DB.put("allowedgroups", JSON.stringify(g));
+}
+async function blockGroup(env, id) {
+  const g = (await env.DB.get("allowedgroups", "json")) || {};
+  const had = !!g[String(id)];
+  delete g[String(id)];
+  await env.DB.put("allowedgroups", JSON.stringify(g));
+  return had;
+}
+const answerCb = (env, q, text, alert) => api(env, "answerCallbackQuery", { callback_query_id: q.id, ...(text ? { text, show_alert: !!alert } : {}) });
+// Bot added to a group that is not allowed: stay silent there, ask the Admin in private.
+const tellAdminNewGroup = (env, chat) =>
+  send(env, env.ADMIN_ID, `👥 Bot ကို group ထဲ ထည့်ထားပါတယ်\n<b>${esc(chat.title || "")}</b>\n<code>${chat.id}</code>\nခွင့်မပြုမချင်း group ထဲမှာ ဘာမှမလုပ်ပါဘူး။`, {
+    reply_markup: { inline_keyboard: [[{ text: "✅ ဒီ group ကို ခွင့်ပြုမယ်", callback_data: `gallow:${chat.id}` }]] },
+  });
 
 // ---- quote builders (used by buttons, replies and commands) ----
 async function quoteTon(env, m, me, cfg, num, addr) {
@@ -318,6 +441,9 @@ async function askReply(env, q, pending, text, placeholder) {
 // Button taps in a group
 async function onGroupCb(env, q, a, b) {
   const chat = q.message.chat.id;
+  if (!(await groupAllowed(env, chat))) return answerCb(env, q, "⛔ ဒီ group ကို Admin ခွင့်မပြုထားပါ", true);
+  if (String(q.from.id) !== String(env.ADMIN_ID) && a !== "price" && a !== "rate") return answerCb(env, q, "🔐 Admin ပဲ သုံးလို့ရပါတယ်", true);
+  await answerCb(env, q);
   const me = await botName(env);
   const cfg = await getCfg(env);
   const pm = { chat: q.message.chat, from: q.from, message_id: q.message.message_id };
@@ -327,8 +453,8 @@ async function onGroupCb(env, q, a, b) {
     return out;
   };
 
-  if (a === "price") return send(env, chat, priceTable(cfg));
-  if (a === "rate") return send(env, chat, "📈 <b>MMK Rate</b>\n" + rateTable(cfg) + latestLine(cfg));
+  if (a === "price") return sendRich(env, chat, priceRich(cfg), priceTable(cfg));
+  if (a === "rate") return sendRich(env, chat, rateRich(cfg, "📈 MMK Rate"), "📈 <b>MMK Rate</b>\n" + rateTable(cfg) + latestLine(cfg));
   if (a === "help") return send(env, chat, featuresText(false));
 
   if (a === "stars") {
@@ -367,56 +493,89 @@ async function onGroupCb(env, q, a, b) {
   if (a === "p") return quotePremium(env, pm, me, cfg, b);
 }
 
+const DIRECT_SEND_RE = /^(?:\/sendton(?:@\w+)?\s+)?(\d+(?:[.,]\d+)?)\s+([A-Za-z0-9_\-]{48})$/;
 async function onGroup(env, m) {
   const me = await botName(env);
-  // bot just added to a group -> post + pin the button panel
+  const isAdmin = String(m.from.id) === String(env.ADMIN_ID);
+  // bot just added to a group: panel only if the group is allowed, otherwise ask the Admin (in private)
   if (m.new_chat_members && m.new_chat_members.some((u) => u.is_bot && (u.username || "").toLowerCase() === me.toLowerCase())) {
-    await rememberGroup(env, m.chat);
-    return postPanel(env, m.chat.id);
+    if (await groupAllowed(env, m.chat.id)) return postPanel(env, m.chat.id);
+    return tellAdminNewGroup(env, m.chat);
   }
-  await rememberGroup(env, m.chat);
   const text = (m.text || "").trim();
+  if (!text) return;
+  const chat = m.chat.id;
+  const isCmd = text.startsWith("/");
+  const rt = m.reply_to_message;
+  const replyToBot = !!(rt && rt.from && rt.from.is_bot && (rt.from.username || "").toLowerCase() === me.toLowerCase());
+  const direct = isAdmin && !isCmd ? text.match(DIRECT_SEND_RE) : null;
+  // Nothing here is for the bot: no KV read, no reply (a busy group costs nothing)
+  if (!isCmd && !(isAdmin && (replyToBot || direct))) return;
+
+  const [head, ...args] = text.split(/\s+/);
+  const [cmd, tag] = isCmd ? head.slice(1).toLowerCase().split("@") : [""];
+  if (tag && tag !== me.toLowerCase()) return; // meant for another bot
+
+  // ---- group management: Admin only, works even before the group is allowed ----
+  if (isAdmin && (cmd === "allowgroup" || cmd === "addgroup")) {
+    await allowGroup(env, chat, m.chat.title);
+    await send(env, chat, `✅ ဒီ group ကို ခွင့်ပြုပြီးပါပြီ။\n<code>${chat}</code>`);
+    return postPanel(env, chat);
+  }
+  if (isAdmin && (cmd === "removegroup" || cmd === "blockgroup")) {
+    await blockGroup(env, chat);
+    return send(env, chat, "⛔ ဒီ group ကို ခွင့်ပြုချက် ပြန်ရုပ်ပါပြီ။ ဒီကနေ bot ဘာမှမလုပ်တော့ပါ။");
+  }
+  if (isAdmin && cmd === "groupid") return send(env, chat, `Group ID: <code>${chat}</code>`);
+
+  // ---- every other action needs an allowed group ----
+  if (!(await groupAllowed(env, chat))) return;
   const cfg = await getCfg(env);
 
-  // reply to one of our ForceReply prompts (button flow)
-  const rt = m.reply_to_message;
-  if (rt && rt.from && rt.from.is_bot && (rt.from.username || "").toLowerCase() === me.toLowerCase() && text && !text.startsWith("/")) {
-    const key = `gp:${m.chat.id}:${m.from.id}`;
-    const p = await env.DB.get(key, "json");
-    if (!p) return;
-    await env.DB.delete(key);
-    const parts = text.split(/\s+/);
-    if (p.kind === "ton") {
-      if (p.amount) return quoteTon(env, m, me, cfg, String(p.amount), parts[0]);
-      const num = parts.find(isNum);
-      return quoteTon(env, m, me, cfg, num, parts.find((x) => x !== num));
-    }
-    if (p.kind === "stars") {
-      if (p.qty) return quoteStars(env, m, me, cfg, String(p.qty), parts[0]);
-      const num = parts.find((x) => /^\d+$/.test(x));
-      return quoteStars(env, m, me, cfg, num, parts.find((x) => x !== num));
-    }
-    return;
-  }
+  // everyone: PRICE VIEW only
+  if (cmd === "price" || cmd === "prices") return sendRich(env, chat, priceRich(cfg), priceTable(cfg));
+  if (cmd === "rate") return sendRich(env, chat, rateRich(cfg, "📈 MMK Rate"), "📈 <b>MMK Rate</b>\n" + rateTable(cfg) + latestLine(cfg));
+  if (!isAdmin) return; // members get nothing else
 
-  // optional commands (the buttons above are the main way)
-  if (!text.startsWith("/")) return;
-  const [head, ...args] = text.split(/\s+/);
-  const [cmd, tag] = head.slice(1).toLowerCase().split("@");
-  if (tag && tag !== me.toLowerCase()) return; // meant for another bot
-  const chat = m.chat.id;
+  // ---- Admin only below ----
+  // reply to one of our ForceReply prompts (button flow)
+  if (replyToBot && !isCmd) {
+    const key = `gp:${chat}:${m.from.id}`;
+    const p = await env.DB.get(key, "json");
+    if (p) {
+      await env.DB.delete(key);
+      const parts = text.split(/\s+/);
+      if (p.kind === "ton") {
+        if (p.amount) return quoteTon(env, m, me, cfg, String(p.amount), parts[0]);
+        const num = parts.find(isNum);
+        return quoteTon(env, m, me, cfg, num, parts.find((x) => x !== num));
+      }
+      if (p.kind === "stars") {
+        if (p.qty) return quoteStars(env, m, me, cfg, String(p.qty), parts[0]);
+        const num = parts.find((x) => /^\d+$/.test(x));
+        return quoteStars(env, m, me, cfg, num, parts.find((x) => x !== num));
+      }
+      return;
+    }
+  }
+  // "5 UQ...wallet"  or  "/sendton 5 UQ...wallet"  -> hot wallet sends TON right away
+  const dm = direct || (isCmd && cmd === "sendton" ? text.match(DIRECT_SEND_RE) : null);
+  if (dm) return adminSendTon(env, chat, m.message_id, dm[1], dm[2]);
+  if (isCmd && cmd === "sendton") return send(env, chat, "ပုံစံ: <code>/sendton 5 UQ...wallet</code>");
+
   if (cmd === "start" || cmd === "panel" || cmd === "help") return postPanel(env, chat);
-  if (cmd === "price" || cmd === "prices") return send(env, chat, priceTable(cfg));
-  if (cmd === "rate") return send(env, chat, "📈 <b>MMK Rate</b>\n" + rateTable(cfg) + latestLine(cfg));
+  if (cmd === "shop") return postShop(env, chat);
+  // quotes: reply to a member's message and the quote is made FOR that member (so only they can order from it)
+  const target = rt && rt.from && !rt.from.is_bot ? { ...m, from: rt.from } : m;
   if (cmd === "ton") {
     const num = args.find(isNum);
-    return quoteTon(env, m, me, cfg, num, args.find((x) => x !== num));
+    return quoteTon(env, target, me, cfg, num, args.find((x) => x !== num));
   }
   if (cmd === "stars") {
     const num = args.find((x) => /^\d+$/.test(x));
-    return quoteStars(env, m, me, cfg, num, args.find((x) => x !== num));
+    return quoteStars(env, target, me, cfg, num, args.find((x) => x !== num));
   }
-  if (cmd === "premium") return quotePremium(env, m, me, cfg, args[0]);
+  if (cmd === "premium") return quotePremium(env, target, me, cfg, args[0]);
 }
 
 // /start q_<id> from a group quote's "Order" button
@@ -482,6 +641,82 @@ export default {
   },
 };
 
+// Hot wallet sends `amount` TON to `addr` (amount + wallet address is all that is needed). Admin only - callers check that.
+async function adminSendTon(env, chat, msgId, amountRaw, addr) {
+  const amount = Number(String(amountRaw).replace(",", "."));
+  if (!(amount > 0) || amount > MAX_TON) return send(env, chat, `❌ ပမာဏ မှားနေပါတယ် (0 ထက်ကြီး၊ ${MAX_TON} အောက်)`);
+  try { Address.parse(addr); } catch { return send(env, chat, "❌ Wallet address မမှန်ပါ။ ပြန်စစ်ပါ။"); }
+  // duplicate-update guard (Telegram may redeliver while we wait for the chain)
+  const dupKey = `asend:${chat}:${msgId}`;
+  if (await env.DB.get(dupKey)) return;
+  await env.DB.put(dupKey, "1", { expirationTtl: 3600 });
+
+  const id = Date.now().toString(36);
+  const order = { id, uid: env.ADMIN_ID, username: "", product: "ton", label: `💎 ${amount} TON`, ton: amount, qty: amount, target: addr, price: "ကျပ် -", status: "sending", admin: true };
+  await env.DB.put(`ord:${id}`, JSON.stringify(order));
+  const tv = [{ text: "🔍 Show On TonViewer", url: `https://tonviewer.com/${encodeURIComponent(addr)}` }];
+  const card = (note) => {
+    const rows = [["Item", `${amount} TON`], ["To", addr], ["Status", STATUS[order.status] || order.status], ["Time", stamp()], ...(note ? [["Note", note]] : [])];
+    return {
+      blocks: [rpara(`🧾 TON Order #${id}`, true), rtable(["Field", "Details"], rows)],
+      html: `🧾 <b>TON Order #${id}</b>\n<pre>` + rows.map(([k, v]) => k.padEnd(7) + ": " + esc(v)).join("\n") + "</pre>",
+    };
+  };
+  const first = card();
+  const sent = await sendRich(env, chat, first.blocks, first.html, { reply_markup: { inline_keyboard: [tv] } });
+  const mid = sent && sent.ok && sent.result ? sent.result.message_id : 0;
+  // show the new status on the SAME card (falls back to a new message if Telegram refuses the edit)
+  const show = async (note) => {
+    const c = card(note);
+    if (mid) {
+      const r = await api(env, "editMessageText", { chat_id: chat, message_id: mid, rich_message: { blocks: [...c.blocks, ...rbuttons([tv])] } });
+      if (r && (r.ok || /not modified/i.test(r.description || ""))) return;
+    }
+    await sendRich(env, chat, c.blocks, c.html, { reply_markup: { inline_keyboard: [tv] } });
+  };
+  try {
+    await sendTon(env, addr, amount, `Order ${id}`);
+  } catch (e) {
+    order.status = e.safe ? "rejected" : "check";
+    await env.DB.put(`ord:${id}`, JSON.stringify(order));
+    return show(e.safe
+      ? `${e.message} - ဘာမှမပို့ရသေးပါ၊ ပြန်ပို့လို့ရပါတယ်။`
+      : `${e.message} - ပို့မပို့ မသေချာပါ။ TonViewer မှာ အရင်စစ်ပါ၊ ပြန်မပို့ပါနဲ့။`);
+  }
+  order.status = "done";
+  await env.DB.put(`ord:${id}`, JSON.stringify(order));
+  await touchPins(env);
+  return show();
+}
+
+// 🔗 Connect: asks for a group ID, connects it, posts the (price-only) panel there. Connected groups are listed here,
+// each with "📌 re-post panel" and "❌ disconnect".
+async function connectMenu(env, chat, uid) {
+  await setState(env, uid, { step: "connect" });
+  const g = await allowedGroups(env);
+  const list = Object.entries(g);
+  const blocks = [
+    rpara("🔗 Connect", true),
+    ...(list.length ? [rtable(["Group", "ID"], list.map(([id, t]) => [String(t).slice(0, 30), id]))] : [rpara("Connect လုပ်ထားတဲ့ group မရှိသေးပါ")]),
+    rpara("Connect လုပ်မယ့် Group ID ကို ပို့ပါ (ဥပမာ -1001234567890)"),
+    rpara("Group ID သိဖို့: Bot ကို group ထဲထည့်ပြီး group ထဲမှာ /groupid ရိုက်ပါ။"),
+  ];
+  const kb = list.slice(0, 10).map(([id, t]) => [{ text: `📌 ${String(t).slice(0, 20)}`, callback_data: `gpost:${id}` }, { text: "❌ Disconnect", callback_data: `gdisc:${id}` }]);
+  const classic = "🔗 <b>Connect</b>\n" + (list.length ? "<pre>" + list.map(([id, t]) => `${esc(String(t).slice(0, 30))}\n  ${id}`).join("\n") + "</pre>\n" : "Connect လုပ်ထားတဲ့ group မရှိသေးပါ\n") +
+    "Connect လုပ်မယ့် Group ID ကို ပို့ပါ (ဥပမာ <code>-1001234567890</code>)\nGroup ID သိဖို့: group ထဲမှာ /groupid ရိုက်ပါ။";
+  return sendRich(env, chat, blocks, classic, kb.length ? { reply_markup: { inline_keyboard: kb } } : {});
+}
+async function connectGroup(env, chat, uid, gid) {
+  const r = await api(env, "getChat", { chat_id: gid });
+  if (!r.ok || r.result.type === "private") return send(env, chat, `❌ Connect မရပါ - Group ID မမှန်ပါ (သို့) Bot က အဲ့ group ထဲမှာ မရှိသေးပါ။\nBot ကို group ထဲ အရင်ထည့်ပြီး ID ပြန်ပို့ပါ။\n${esc((r && r.description) || "")}`);
+  await allowGroup(env, r.result.id, r.result.title);
+  await setState(env, uid, {});
+  const pr = await postPanel(env, r.result.id);
+  const rows = [["Group", r.result.title || "-"], ["ID", String(r.result.id)], ["Panel", pr.ok ? "📌 pinned ✅" : "⚠️ မတင်နိုင်ပါ - Bot ကို group admin လုပ်ပါ"], ["Status", "✅ Successfully Connected"]];
+  return sendRich(env, chat, [rpara("🔗 Connect", true), rtable(["Field", "Details"], rows)],
+    "🔗 <b>Connect</b>\n<pre>" + rows.map(([k, v]) => k.padEnd(7) + ": " + esc(v)).join("\n") + "</pre>");
+}
+
 async function onMessage(env, m) {
   if (m.chat.type !== "private") return m.from && !m.from.is_bot ? onGroup(env, m) : undefined;
   const uid = m.from.id;
@@ -513,22 +748,38 @@ async function onMessage(env, m) {
     return send(env, chat, r.ok ? "✅ Command menu သတ်မှတ်ပြီးပါပြီ။" : `⚠️ ${esc(r.description)}`);
   }
   if (text === "🛒 ဝယ်မယ်") return send(env, chat, "ဘာဝယ်ချင်ပါသလဲ?", mainMenu);
-  if (text === "📋 စျေးနှုန်း") return send(env, chat, priceTable(await getCfg(env)));
+  if (text === "📋 စျေးနှုန်း") { const c = await getCfg(env); return sendRich(env, chat, priceRich(c), priceTable(c)); }
   if (text === "📞 Admin") return send(env, chat, "Admin ကို ဆက်သွယ်ရန်: @your_admin_username");
   if (text === "📦 ကျွန်တော့် Order") {
     const os = await listOrders(env, (o) => o.uid === uid);
-    return send(env, chat, "📦 <b>သင့် Order များ</b>\n" + ordersTable(os));
+    return sendRich(env, chat, [rpara("📦 သင့် Order များ", true), ...ordersRich(os)], "📦 <b>သင့် Order များ</b>\n" + ordersTable(os));
   }
   if (isAdmin && (text === "/balance" || text === "💰 Star Balance")) {
     const r = await api(env, "getMyStarBalance", {});
-    return send(env, chat, r.ok ? `💰 Bot Star Balance: <b>${r.result.amount} ⭐</b>` : `⚠️ ${esc(r.description)}`);
+    return r.ok
+      ? sendRich(env, chat, [rpara("💰 Bot Star Balance", true), rtable(["Item", "Amount"], [["Stars", r.result.amount + " ⭐"]])], `💰 Bot Star Balance: <b>${r.result.amount} ⭐</b>`)
+      : send(env, chat, `⚠️ ${esc(r.description)}`);
   }
-  if (isAdmin && text === "👥 Group Panel") {
-    const g = (await env.DB.get("groups", "json")) || {};
-    const rows = Object.entries(g).map(([id, title]) => [{ text: String(title).slice(0, 40), callback_data: `gpost:${id}` }]);
-    if (!rows.length) return send(env, chat, "Group မရှိသေးပါ။ Bot ကို group ထဲထည့်လိုက်ရင် panel ကို အလိုအလျောက်တင်ပါမယ်။");
-    return send(env, chat, "👥 Panel တင်/ပြန်တင်မယ့် group ရွေးပါ:", { reply_markup: { inline_keyboard: rows } });
+  if (isAdmin && (text === "/groups" || text.startsWith("/allowgroup") || text.startsWith("/removegroup"))) {
+    const [c, gid] = text.trim().split(/\s+/);
+    if (c === "/allowgroup" && gid) {
+      const r = await api(env, "getChat", { chat_id: gid });
+      if (!r.ok) return send(env, chat, `❌ Group ID မမှန်ပါ (သို့) Bot က အဲ့ group ထဲမှာ မရှိသေးပါ။\n${esc(r.description || "")}`);
+      await allowGroup(env, r.result.id, r.result.title);
+      const pr = await postPanel(env, r.result.id);
+      return send(env, chat, `✅ ခွင့်ပြုပြီးပါပြီ: <b>${esc(r.result.title || "")}</b>\n<code>${r.result.id}</code>${pr.ok ? "" : "\n⚠️ Panel မတင်နိုင်ပါ - Bot ကို admin လုပ်ပေးပါ"}`);
+    }
+    if (c === "/removegroup" && gid) {
+      const had = await blockGroup(env, gid);
+      return send(env, chat, had ? `⛔ ခွင့်ပြုချက် ရုပ်ပြီးပါပြီ: <code>${esc(gid)}</code>` : "ဒီ ID က ခွင့်ပြုထားတဲ့ စာရင်းထဲမှာ မရှိပါ။");
+    }
+    const g = await allowedGroups(env);
+    const rows = Object.entries(g).map(([id, title]) => [String(title).slice(0, 30), id]);
+    return sendRich(env, chat,
+      [rpara("👥 ခွင့်ပြုထားတဲ့ Group များ", true), ...(rows.length ? [rtable(["Group", "ID"], rows)] : [rpara("မရှိသေးပါ")]), rpara("ထည့်: /allowgroup <id> · ဖြုတ်: /removegroup <id>")],
+      "👥 <b>ခွင့်ပြုထားတဲ့ Group များ</b>\n" + (rows.length ? "<pre>" + rows.map(([t, id]) => `${esc(t)}\n  ${id}`).join("\n") + "</pre>" : "မရှိသေးပါ") + "\nထည့်: /allowgroup &lt;id&gt; · ဖြုတ်: /removegroup &lt;id&gt;");
   }
+  if (isAdmin && (text === "🔗 Connect" || text === "👥 Group Panel")) return connectMenu(env, chat, uid);
   if (isAdmin && text === "📌 Pin Update") {
     await refreshPins(env);
     return send(env, chat, "✅ Pin message update ပြီးပါပြီ။ (Chat အပေါ်ဆုံးမှာ ကြည့်ပါ)");
@@ -536,7 +787,7 @@ async function onMessage(env, m) {
   if (isAdmin && text === "⚙️ Rate သတ်မှတ်") {
     const cfg = await getCfg(env);
     const rows = Object.entries(RATE_KEYS).map(([k, v]) => [{ text: v.label, callback_data: `rate:${k}` }]);
-    return send(env, chat, "⚙️ <b>MMK Rate</b>\n" + rateTable(cfg) + "ပြောင်းချင်တာ ရွေးပါ:", { reply_markup: { inline_keyboard: rows } });
+    return sendRich(env, chat, [...rateRich(cfg, "⚙️ MMK Rate"), rpara("ပြောင်းချင်တာ ရွေးပါ:")], "⚙️ <b>MMK Rate</b>\n" + rateTable(cfg) + "ပြောင်းချင်တာ ရွေးပါ:", { reply_markup: { inline_keyboard: rows } });
   }
   if (isAdmin && text.startsWith("/setrate")) {
     const [, k, v] = text.trim().split(/\s+/);
@@ -544,28 +795,43 @@ async function onMessage(env, m) {
   }
   if (isAdmin && text === "/hotwallet") {
     try {
-      const { wallet, contract } = await getWallet(env);
-      const bal = await contract.getBalance();
-      const addr = wallet.address.toString({ bounceable: false });
-      const balStr = fromNano(bal);
+      const list = await walletReport(env);
+      const act = list.find((w) => w.active) || list[0];
+      if (act.error) throw new Error(act.error);
+      const addr = act.addr, balStr = act.bal;
+      const name = (w) => (w.ver === "v5" ? "W5" : "V4R2") + (w.active ? " ✅ bot uses this" : "");
+      // Native Telegram table (Bot API 10.1 rich message)
+      let html = "<h3>🔥 Hot Wallet</h3>" +
+        '<table bordered compact>' +
+        `<tr><td>Wallet</td><td>${esc(name(act))}</td></tr>` +
+        `<tr><td rowspan="3" valign="middle">Address</td><td><code>${esc(addr.slice(0, 16))}</code></td></tr>` +
+        `<tr><td><code>${esc(addr.slice(16, 32))}</code></td></tr>` +
+        `<tr><td><code>${esc(addr.slice(32))}</code></td></tr>` +
+        `<tr><td>Balance</td><td><b>${esc(balStr)}</b> TON</td></tr></table>`;
+      const other = list.find((w) => !w.active);
+      let warn = "";
+      if (other && !other.error) {
+        html += `<p><b>${esc(name(other))}</b> (same 24 words, different address)</p>` +
+          '<table bordered compact>' +
+          `<tr><td rowspan="3" valign="middle">Address</td><td><code>${esc(other.addr.slice(0, 16))}</code></td></tr>` +
+          `<tr><td><code>${esc(other.addr.slice(16, 32))}</code></td></tr>` +
+          `<tr><td><code>${esc(other.addr.slice(32))}</code></td></tr>` +
+          `<tr><td>Balance</td><td><b>${esc(other.bal)}</b> TON</td></tr></table>`;
+        if (Number(other.bal) > Number(balStr)) {
+          warn = `⚠️ ${other.ver === "v4" ? "V4R2" : "W5"} wallet မှာ ${other.bal} TON ရှိနေပါတယ် (Bot သုံးနေတဲ့ wallet မှာ ${balStr} TON ပဲရှိ)။ ဒီ address ကို ဖြည့်ထားတာဆိုရင် Worker secret TON_WALLET_VERSION=${other.ver === "v4" ? "v4" : "v5"} ထည့်ပြီး deploy လုပ်ပါ။`;
+          html += `<p>${esc(warn)}</p>`;
+        }
+      }
+      html += "<p>ဒီ address ကို TON ဖြည့်ပါ</p>" +
+        // buttons inside the message bubble
+        `<tg-button-row align="center"><tg-button type="copy_text" style="primary" text="${esc(addr)}">📋 Copy Address</tg-button></tg-button-row>` +
+        `<tg-button-row align="center"><tg-button type="copy_text" style="success" text="${esc(balStr)}">📋 Copy Balance</tg-button></tg-button-row>`;
       const kb = {
         inline_keyboard: [
           [{ text: "📋 Copy Address", copy_text: { text: addr } }],
           [{ text: "📋 Copy Balance", copy_text: { text: balStr } }],
         ],
       };
-      // Native Telegram table (Bot API 10.1 rich message)
-      const html =
-        "<h3>🔥 Hot Wallet</h3>" +
-        '<table bordered compact>' +
-        `<tr><td rowspan="3" valign="middle">Address</td><td><code>${esc(addr.slice(0, 16))}</code></td></tr>` +
-        `<tr><td><code>${esc(addr.slice(16, 32))}</code></td></tr>` +
-        `<tr><td><code>${esc(addr.slice(32))}</code></td></tr>` +
-        `<tr><td>Balance</td><td><b>${esc(balStr)}</b> TON</td></tr></table>` +
-        "<p>ဒီ address ကို TON ဖြည့်ပါ</p>" +
-        // buttons inside the message bubble
-        `<tg-button-row align="center"><tg-button type="copy_text" style="primary" text="${esc(addr)}">📋 Copy Address</tg-button></tg-button-row>` +
-        `<tg-button-row align="center"><tg-button type="copy_text" style="success" text="${esc(balStr)}">📋 Copy Balance</tg-button></tg-button-row>`;
       const r = await api(env, "sendRichMessage", { chat_id: chat, rich_message: { html } });
       if (r && r.ok) return;
       // fallback: old text box if rich messages are unavailable
@@ -574,41 +840,28 @@ async function onMessage(env, m) {
       const row = (x) => "│ " + x.padEnd(w1) + " │";
       const line = "─".repeat(w1 + 2);
       const table = ["┌" + line + "┐", row("🔥 HOT WALLET (TON)"), "├" + line + "┤", row("Address"), row(a1), row(a2), "├" + line + "┤", row("Balance"), row(balStr + " TON"), "└" + line + "┘"].join("\n");
-      return send(env, chat, `<pre>${esc(table)}</pre>\nဒီ address ကို TON ဖြည့်ပါ`, { reply_markup: kb });
+      return send(env, chat, `<pre>${esc(table)}</pre>${warn ? "\n" + esc(warn) : ""}\nဒီ address ကို TON ဖြည့်ပါ`, { reply_markup: kb });
     } catch (e) {
       return send(env, chat, `⚠️ ${esc(e.message)}`);
     }
   }
   // Admin direct send: "5 UQ..." or "/sendton 5 UQ..." -> hot wallet sends TON immediately
   if (isAdmin) {
-    const mm = text.trim().match(/^(?:\/sendton\s+)?(\d+(?:[.,]\d+)?)\s+([A-Za-z0-9_\-]{48})$/);
-    if (mm) {
-      const amount = Number(mm[1].replace(",", "."));
-      const addr = mm[2];
-      if (!(amount > 0) || amount > MAX_TON) return send(env, chat, `❌ ပမာဏ မှားနေပါတယ် (0 ထက်ကြီး၊ ${MAX_TON} အောက်)`);
-      try { Address.parse(addr); } catch { return send(env, chat, "❌ Wallet address မမှန်ပါ။ ပြန်စစ်ပါ။"); }
-      // duplicate-update guard (Telegram may redeliver while we wait for the chain)
-      const dupKey = `asend:${chat}:${m.message_id}`;
-      if (await env.DB.get(dupKey)) return;
-      await env.DB.put(dupKey, "1", { expirationTtl: 3600 });
-      await send(env, chat, `📤 ပို့နေပါတယ်...\n<b>${esc(String(amount))} TON</b>\n<code>${esc(addr)}</code>`);
-      try {
-        await sendTon(env, addr, amount, "Admin send");
-      } catch (e) {
-        return send(env, chat, e.safe
-          ? `⚠️ ${esc(e.message)}\nဘာမှမပို့ရသေးပါ၊ ပြန်ပို့လို့ရပါတယ်။`
-          : `⚠️ ${esc(e.message)}\nပို့မပို့ မသေချာပါ။ /balance နဲ့ wallet ကို အရင်စစ်ပြီးမှ ပြန်မပို့ပါနဲ့။`);
-      }
-      return send(env, chat, `✅ ပို့ပြီးပါပြီ\n<b>${esc(String(amount))} TON</b>\n<code>${esc(addr)}</code>`);
-    }
+    const mm = text.trim().match(DIRECT_SEND_RE);
+    if (mm) return adminSendTon(env, chat, m.message_id, mm[1], mm[2]);
   }
-  if (isAdmin && text === "🧾 Pending") {
+  if (isAdmin && (text === "🧾 Pending" || text === "/pending")) {
     const os = await listOrders(env, (o) => ["pending", "approved", "check"].includes(o.status));
-    return send(env, chat, "🧾 <b>Pending Orders</b>\n" + ordersTable(os));
+    return sendRich(env, chat, [rpara("🧾 Pending Orders", true), ...ordersRich(os)], "🧾 <b>Pending Orders</b>\n" + ordersTable(os));
   }
 
   const st = await getState(env, uid);
 
+  if (st.step === "connect" && isAdmin && text) {
+    const gid = text.trim();
+    if (!/^-?\d{5,}$/.test(gid)) return send(env, chat, "❌ Group ID က ဂဏန်းပဲ ဖြစ်ရပါမယ် (ဥပမာ -1001234567890)။ ပြန်ပို့ပါ။");
+    return connectGroup(env, chat, uid, gid);
+  }
   if (st.step === "setrate" && isAdmin && text) {
     await setState(env, uid, {});
     return saveRate(env, chat, st.key, text);
@@ -633,18 +886,16 @@ async function onMessage(env, m) {
     const order = { id, uid, username: m.from.username || "", ...st, status: "pending" };
     await env.DB.put(`ord:${id}`, JSON.stringify(order));
     await setState(env, uid, {});
-    await send(env, chat, userCard(order, `✅ <b>Order #${id}</b> လက်ခံပြီးပါပြီ။ Admin စစ်ဆေးပြီး ဆောင်ရွက်ပေးပါမယ်။`));
+    await sendCard(env, chat, order, `✅ <b>Order #${id}</b> လက်ခံပြီးပါပြီ။ Admin စစ်ဆေးပြီး ဆောင်ရွက်ပေးပါမယ်။`);
     const fileId = m.photo[m.photo.length - 1].file_id;
-    return api(env, "sendPhoto", {
-      chat_id: env.ADMIN_ID,
-      photo: fileId,
-      parse_mode: "HTML",
-      caption: adminCard(order),
+    // 1) the payment screenshot  2) the order details as a table card (rich message) with the buttons inside it
+    await api(env, "sendPhoto", { chat_id: env.ADMIN_ID, photo: fileId, caption: `🧾 Order #${id} · payment screenshot` });
+    return sendRich(env, env.ADMIN_ID, adminRich(order), adminCard(order), {
       reply_markup: {
         inline_keyboard: [[
           { text: "✅ Approve", callback_data: `ok:${id}` },
           { text: "❌ Reject", callback_data: `no:${id}` },
-        ]],
+        ], ...cardRows(order)],
       },
     });
   }
@@ -656,9 +907,8 @@ async function onCallback(env, q) {
   const uid = q.from.id;
   const chat = q.message.chat.id;
   const [act, a, b] = q.data.split(":");
+  if (act === "g") return onGroupCb(env, q, a, b); // answers the tap itself (it can show a popup)
   await api(env, "answerCallbackQuery", { callback_query_id: q.id });
-
-  if (act === "g") return onGroupCb(env, q, a, b);
 
   if (act === "prod") {
     const cfg = await getCfg(env);
@@ -688,6 +938,16 @@ async function onCallback(env, q) {
   // ---- admin actions ----
   if (String(uid) !== String(env.ADMIN_ID)) return;
 
+  if (act === "gallow") {
+    const r = await api(env, "getChat", { chat_id: a });
+    await allowGroup(env, a, r.ok ? r.result.title : a);
+    const pr = await postPanel(env, a);
+    return send(env, chat, `✅ ခွင့်ပြုပြီးပါပြီ: <b>${esc(r.ok ? r.result.title || "" : a)}</b>${pr.ok ? "" : "\n⚠️ Panel မတင်နိုင်ပါ - Bot ကို group admin လုပ်ပေးပါ"}`);
+  }
+  if (act === "gdisc") {
+    const had = await blockGroup(env, a);
+    return send(env, chat, had ? `⛔ Disconnect လုပ်ပြီးပါပြီ: <code>${esc(a)}</code>` : "ဒီ group က Connect မလုပ်ထားပါ။");
+  }
   if (act === "gpost") {
     const r = await postPanel(env, a);
     return send(env, chat, r.ok ? "✅ Group ထဲ panel တင်ပြီးပါပြီ။" : `⚠️ ${esc(r.description)}\n(Bot က group ထဲမှာ ရှိသေးလား စစ်ပါ)`);
@@ -705,7 +965,7 @@ async function onCallback(env, q) {
   if (act === "no") {
     order.status = "rejected";
     await env.DB.put(`ord:${order.id}`, JSON.stringify(order));
-    await send(env, order.uid, userCard(order, `❌ <b>Order #${order.id}</b> ကို ငြင်းပယ်လိုက်ပါတယ်။ Admin ကို ဆက်သွယ်ပါ။`));
+    await sendCard(env, order.uid, order, `❌ <b>Order #${order.id}</b> ကို ငြင်းပယ်လိုက်ပါတယ်။ Admin ကို ဆက်သွယ်ပါ။`);
     return refreshCard(env, q, order);
   }
 
@@ -728,7 +988,7 @@ async function onCallback(env, q) {
       }
       order.status = "done";
       await env.DB.put(`ord:${order.id}`, JSON.stringify(order));
-      await send(env, order.uid, userCard(order, `🎉 <b>Order #${order.id}</b> ပို့ပြီးပါပြီ! (blockchain မှာ ၁ မိနစ်ခန့် ကြာနိုင်ပါတယ်)`));
+      await sendCard(env, order.uid, order, `🎉 <b>Order #${order.id}</b> ပို့ပြီးပါပြီ! (blockchain မှာ ၁ မိနစ်ခန့် ကြာနိုင်ပါတယ်)`);
       await touchPins(env);
       return refreshCard(env, q, order);
     }
@@ -746,7 +1006,7 @@ async function onCallback(env, q) {
       if (!r.ok) return send(env, chat, `⚠️ Premium gift မအောင်မြင်: ${r.description}\n(Bot မှာ Stars လုံလောက်လား စစ်ပါ)`);
       order.status = "done";
       await env.DB.put(`ord:${order.id}`, JSON.stringify(order));
-      await send(env, order.uid, userCard(order, `🎉 <b>Order #${order.id}</b> - Premium ${order.months} လ ပို့ပြီးပါပြီ!`));
+      await sendCard(env, order.uid, order, `🎉 <b>Order #${order.id}</b> - Premium ${order.months} လ ပို့ပြီးပါပြီ!`);
       await touchPins(env);
       return refreshCard(env, q, order);
     }
@@ -754,15 +1014,16 @@ async function onCallback(env, q) {
     order.status = "approved";
     await env.DB.put(`ord:${order.id}`, JSON.stringify(order));
     await refreshCard(env, q, order);
-    return send(env, chat, `🛠 <b>Order #${order.id}</b> - ${esc(itemName(order))}\n<code>${esc(order.target)}</code>\nFragment / wallet ကနေ ပို့ပြီးရင် Done နှိပ်ပါ။`, {
-      reply_markup: { inline_keyboard: [[{ text: "✔️ Done", callback_data: `done:${order.id}` }]] },
-    });
+    return sendRich(env, chat,
+      [rpara(`🛠 Order #${order.id} - ${itemName(order)}`, true), rtable(["Field", "Details"], [["Item", itemName(order)], ["Wallet", String(order.target)]]), rpara("Fragment / wallet ကနေ ပို့ပြီးရင် Done နှိပ်ပါ။")],
+      `🛠 <b>Order #${order.id}</b> - ${esc(itemName(order))}\n<code>${esc(order.target)}</code>\nFragment / wallet ကနေ ပို့ပြီးရင် Done နှိပ်ပါ။`,
+      { reply_markup: { inline_keyboard: [[{ text: "✔️ Done", callback_data: `done:${order.id}` }], ...cardRows(order)] } });
   }
 
   if (act === "done") {
     order.status = "done";
     await env.DB.put(`ord:${order.id}`, JSON.stringify(order));
-    await send(env, order.uid, userCard(order, `🎉 <b>Order #${order.id}</b> ပို့ပြီးပါပြီ!`));
+    await sendCard(env, order.uid, order, `🎉 <b>Order #${order.id}</b> ပို့ပြီးပါပြီ!`);
     return refreshCard(env, q, order);
   }
 }
@@ -792,7 +1053,7 @@ async function slip10Ed25519(seed, path) {
 }
 
 // ---------- TON hot wallet ----------
-async function getWallet(env) {
+async function getWallet(env, forceVer) {
   if (!env.TON_MNEMONIC) throw new Error("TON_MNEMONIC secret မထည့်ရသေးပါ");
   const words = env.TON_MNEMONIC.trim().split(/\s+/);
   let key;
@@ -800,7 +1061,7 @@ async function getWallet(env) {
   else if (words.length === 12 || words.length === 24) key = keyPairFromSeed(Buffer.from(await slip10Ed25519(await bip39Seed(words), [44, 607, 0]))); // BIP39 (Keeper new wallets)
   else throw new Error("TON_MNEMONIC စာလုံး ၁၂ (သို့) ၂၄ လုံး ဖြစ်ရပါမယ်");
   // Default W5 (V5R1, current Tonkeeper). Set secret TON_WALLET_VERSION=v4 to use the old V4R2 wallet.
-  const useV4 = String(env.TON_WALLET_VERSION || "").toLowerCase().startsWith("v4");
+  const useV4 = forceVer ? forceVer === "v4" : String(env.TON_WALLET_VERSION || "").toLowerCase().startsWith("v4");
   const wallet = useV4
     ? WalletContractV4.create({ workchain: 0, publicKey: key.publicKey })
     : WalletContractV5R1.create({ workchain: 0, publicKey: key.publicKey });
@@ -808,7 +1069,24 @@ async function getWallet(env) {
     endpoint: "https://toncenter.com/api/v2/jsonRPC",
     apiKey: env.TONCENTER_KEY || undefined,
   });
-  return { key, wallet, contract: client.open(wallet) };
+  return { key, wallet, contract: client.open(wallet), ver: useV4 ? "v4" : "v5" };
+}
+
+// Balance of BOTH wallet versions made from the same 24 words (W5 and V4R2 have different addresses). If TON was sent
+// to the address of the version the bot is NOT using, the bot still shows the old balance - this makes that visible.
+async function walletReport(env) {
+  const active = String(env.TON_WALLET_VERSION || "").toLowerCase().startsWith("v4") ? "v4" : "v5";
+  const list = [];
+  for (const ver of ["v5", "v4"]) {
+    try {
+      const w = await getWallet(env, ver);
+      list.push({ ver, active: ver === active, addr: w.wallet.address.toString({ bounceable: false }), bal: fromNano(await w.contract.getBalance()) });
+    } catch (e) {
+      list.push({ ver, active: ver === active, error: e.message });
+    }
+    if (ver === "v5" && !env.TONCENTER_KEY) await new Promise((r) => setTimeout(r, 1200)); // toncenter without a key allows 1 request/second
+  }
+  return list;
 }
 
 async function sendTon(env, to, amountTon, comment) {
