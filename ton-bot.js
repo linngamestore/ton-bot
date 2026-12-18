@@ -128,24 +128,26 @@ const mainMenu = {
 };
 
 // Bottom keyboard (ReplyKeyboard) - always visible under the chat box
+// Blue keyboard buttons (Bot API 9.4 button style "primary")
+const blueKb = (rows) => rows.map((r) => r.map((t) => ({ text: t, style: "primary" })));
 const userKb = {
   reply_markup: {
-    keyboard: [
-      [{ text: "🛒 ဝယ်မယ်" }, { text: "📋 စျေးနှုန်း" }],
-      [{ text: "📦 ကျွန်တော့် Order" }, { text: "📞 Admin" }],
-      [{ text: "ℹ️ Features" }],
-    ],
+    keyboard: blueKb([
+      ["🛒 ဝယ်မယ်", "📋 စျေးနှုန်း"],
+      ["📦 ကျွန်တော့် Order", "📞 Admin"],
+      ["ℹ️ Features"],
+    ]),
     resize_keyboard: true,
     is_persistent: true,
   },
 };
 const adminKb = {
   reply_markup: {
-    keyboard: [
-      [{ text: "📋 စျေးနှုန်း" }, { text: "💰 Star Balance" }],
-      [{ text: "⚙️ Rate သတ်မှတ်" }, { text: "📌 Pin Update" }],
-      [{ text: "ℹ️ Features" }, { text: "🔗 Connect" }],
-    ],
+    keyboard: blueKb([
+      ["📋 စျေးနှုန်း", "💰 Balance"],
+      ["⚙️ Rate သတ်မှတ်", "📌 Pin Update"],
+      ["ℹ️ Features", "🔗 Connect"],
+    ]),
     resize_keyboard: true,
     is_persistent: true,
   },
@@ -178,13 +180,18 @@ const latestLine = (cfg) => `🕒 Rate update: ${cfg.updated ? stamp(cfg.updated
 
 const pkgName = (p) => (p.months ? `Premium ${p.months}m` : p.label.replace(/[^\x20-\x7E]/g, "").trim());
 const priceRich = (cfg) => {
-  const sec = (title, kind) => [
-    rpara(title, true),
-    rtable(["Package", "Price"], PRICES[kind].map((p) => { const n = quote(cfg, kind, p); return [pkgName(p), n ? n.toLocaleString("en-US") + " MMK" : "-"]; })),
-  ];
+  // ONE compact table (emoji in front of each row instead of a heading + header row per section)
+  const icon = { stars: "⭐", ton: "💎", premium: "👑" };
+  const rows = [];
+  for (const kind of ["stars", "ton", "premium"]) {
+    for (const p of PRICES[kind]) {
+      const n = quote(cfg, kind, p);
+      rows.push([`${icon[kind]} ${pkgName(p)}`, n ? n.toLocaleString("en-US") + " MMK" : "-"]);
+    }
+  }
   return [
     rpara("📋 စျေးနှုန်းစာရင်း", true),
-    ...sec("⭐ Stars", "stars"), ...sec("💎 TON", "ton"), ...sec("👑 Premium", "premium"),
+    rtable(["Package", "Price"], rows),
     rpara(latestLine(cfg)),
     { type: "details", summary: "ℹ️ ငွေပေးချေပုံ", blocks: [rpara("ငွေပေးချေပြီး screenshot ပို့ရင် Admin က စစ်ဆေးပြီး ပို့ပေးပါမယ်။ ပုံမှန် 5-30 မိနစ်အတွင်း ရပါမယ်။")] },
   ];
@@ -298,7 +305,7 @@ const featuresText = (isAdmin) =>
   "👥 <b>Group မှာ</b>: 📋 စျေးနှုန်း / 📈 Rate ကြည့်လို့ရပါတယ်။ ဝယ်ချင်ရင် ဒီ bot ထဲမှာ 🛒 ဝယ်မယ် နှိပ်ပါ။" +
   (isAdmin
     ? "\n\n🔐 <b>Admin</b>\n" +
-      "💰 Star Balance · 🧾 Pending order\n" +
+      "💰 Balance (Stars + TON) · /pending\n" +
       "⚙️ Rate သတ်မှတ် (<code>/setrate star 112</code>) - စျေးအားလုံး auto ပြောင်း\n" +
       "📌 Pin Update - Star/TON balance + rate pin (၁၀ မိနစ်တစ်ခါ auto)\n" +
       "🔗 Connect - Group ID ထည့်ပြီး group ချိတ်၊ panel ပြန်တင်၊ ဖြုတ်\n" +
@@ -754,11 +761,22 @@ async function onMessage(env, m) {
     const os = await listOrders(env, (o) => o.uid === uid);
     return sendRich(env, chat, [rpara("📦 သင့် Order များ", true), ...ordersRich(os)], "📦 <b>သင့် Order များ</b>\n" + ordersTable(os));
   }
-  if (isAdmin && (text === "/balance" || text === "💰 Star Balance")) {
+  if (isAdmin && (text === "/balance" || text === "💰 Balance" || text === "💰 Star Balance")) {
     const r = await api(env, "getMyStarBalance", {});
-    return r.ok
-      ? sendRich(env, chat, [rpara("💰 Bot Star Balance", true), rtable(["Item", "Amount"], [["Stars", r.result.amount + " ⭐"]])], `💰 Bot Star Balance: <b>${r.result.amount} ⭐</b>`)
-      : send(env, chat, `⚠️ ${esc(r.description)}`);
+    const stars = r.ok ? `${r.result.amount} ⭐` : "-";
+    let ton = "-", addr = "";
+    if (env.TON_MNEMONIC) {
+      try {
+        const w = await getWallet(env);
+        addr = w.wallet.address.toString({ bounceable: false });
+        ton = fromNano(await w.contract.getBalance()).replace(/(\.\d{3})\d+$/, "$1") + " TON"; // 3 decimals, never rounded up
+      } catch {}
+    }
+    const rows = [["⭐ Bot Stars", stars], ["💎 Hot wallet", ton]];
+    return sendRich(env, chat,
+      [rpara("💰 Balance", true), rtable(["Wallet", "Balance"], rows), ...(r.ok ? [] : [rpara(`⚠️ Stars: ${r.description || "error"}`)])],
+      "💰 <b>Balance</b>\n<pre>" + rows.map(([k, v]) => k.padEnd(14) + esc(v)).join("\n") + "</pre>",
+      addr ? { reply_markup: { inline_keyboard: [[{ text: "🔍 Show On TonViewer", url: `https://tonviewer.com/${encodeURIComponent(addr)}` }]] } } : {});
   }
   if (isAdmin && (text === "/groups" || text.startsWith("/allowgroup") || text.startsWith("/removegroup"))) {
     const [c, gid] = text.trim().split(/\s+/);
