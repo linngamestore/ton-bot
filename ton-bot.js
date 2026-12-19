@@ -1852,6 +1852,14 @@ async function fragTest(env, chat, un) {
     // diagnostics: cookie NAMES only (never values) + hash length, to see what the saved session is missing
     const c = await fragConfig(env);
     const names = c ? String(c.cookie).split(";").map((x) => x.trim().split("=")[0]).filter(Boolean).join(", ") : "-";
-    return send(env, chat, `${esc(e.message)}\n\nCookie: <code>${esc(names)}</code>\nHash: ${c ? String(c.hash).length : 0} လုံး`);
+    // is the session still logged in when fetched from the Worker? (page shows Log Out / own hash)
+    let login = "-";
+    try {
+      const r = await fetch("https://fragment.com/stars/buy", { headers: { cookie: c.cookie, "user-agent": FRAG_UA } });
+      const t = await r.text();
+      const h2 = (t.match(/\/api\?hash=([0-9a-f]+)/) || [])[1] || "";
+      login = `HTTP ${r.status} · logged-in: ${/Log Out|logout/i.test(t) ? "yes" : "NO"} · hash ${h2 === c.hash ? "same" : "DIFFERENT"}`;
+    } catch (x) { login = "fetch fail: " + esc(x.message); }
+    return send(env, chat, `${esc(e.message)}\n\nCookie: <code>${esc(names)}</code>\nHash: ${c ? String(c.hash).length : 0} လုံး\nWorker view: ${login}`);
   }
 }
