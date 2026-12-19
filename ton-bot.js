@@ -235,7 +235,7 @@ async function previewReceipts(env, chat) {
 const ton4 = (n) => fromNano(n).replace(/(\.\d{4})\d+$/, "$1");
 const footerLine = (st) => {
   const f = String((st && st.footer) || "").trim();
-  return f ? (f.includes("=") ? f : ` ${f} `) : "";
+  return f ? (f.includes("=") ? f : `======= ${f} =======`) : "";
 };
 // Stars receipt rows. Customer version: Status, Last Update, Customer, Recipient, Stars, Price.
 // Admin version also has TON (Fragment cost), hot wallet Before/After and the network fee.
@@ -257,9 +257,10 @@ function starRows(o, { name, nano, before, after, admin } = {}) {
       if (fee >= 0n) rows.push(["Network fee", ton4(fee) + " TON"]);
     }
   }
+  rows.unshift(["Type", "Telegram Stars"]);
   return rows;
 }
-const starHead = (o) => `Order #${o.id} - ${o.qty} Stars ပို့ပြီးပါပြီ!`;
+const starHead = (o) => `Stars Receipt - ${o.qty} Stars ပို့ပြီးပါပြီ!`;
 function starReceipt(o, st, opts = {}) {
   const f = footerLine(st);
   return `<b>${esc(starHead(o))}</b>\n<pre>` + starRows(o, opts).map(([k, v]) => k.padEnd(11) + ": " + esc(v)).join("\n") + "</pre>" + (f ? "\n" + esc(f) : "");
@@ -268,6 +269,28 @@ function starReceipt(o, st, opts = {}) {
 function sendStarReceipt(env, chat, o, st, opts = {}, extra = {}) {
   const f = footerLine(st);
   return sendRich(env, chat, [rpara(starHead(o)), rtable([`Order #${o.id}`, ""], starRows(o, opts)), ...(f ? [rpara(f)] : [])], starReceipt(o, st, opts), extra);
+}
+
+// ---------- TON transaction receipt (kept separate from the Stars receipt) ----------
+const tonHead = (o) => `TON Transaction - ${o.ton} TON ပို့ပြီးပါပြီ!`;
+function tonRows(o, admin) {
+  const rows = [
+    ["Type", "TON transfer"],
+    ["Status", STATUS.done],
+    ["Last Update", stamp()],
+    ["Customer", o.username ? "@" + o.username : String(o.uid == null ? "-" : o.uid)],
+    ["To", admin ? String(o.target) : shortAddr(String(o.target))],
+    ["Amount", o.ton + " TON"],
+  ];
+  if (o.price && /\d/.test(o.price)) rows.push(["Price", String(o.price).replace("ကျပ် ", "") + " MMK"]);
+  return rows;
+}
+function sendTonReceipt(env, chat, o, admin) {
+  const rows = tonRows(o, admin);
+  const tv = [{ text: "View on Ton Viewer", url: `https://tonviewer.com/${encodeURIComponent(o.target)}` }];
+  return sendRich(env, chat, [rpara(tonHead(o)), rtable([`Order #${o.id}`, ""], rows)],
+    `<b>${esc(tonHead(o))}</b>\n<pre>` + rows.map(([k, v]) => k.padEnd(11) + ": " + esc(v)).join("\n") + "</pre>",
+    { reply_markup: { inline_keyboard: [tv] } });
 }
 
 // ---------- low TON alert ----------
@@ -755,7 +778,9 @@ async function onGroupCb(env, q, a, b) {
   if (a === "p") return quotePremium(env, pm, me, cfg, b);
 }
 
-const DIRECT_SEND_RE = /^(?:\/sendton(?:@\w+)?\s+)?(\d+(?:[.,]\d+)?)\s+([A-Za-z0-9_\-]{48})$/;
+// "5 UQ...48chars" -> TON, "100 @username" -> Stars. The AMOUNT decides: STARS_FROM (50) and above = Stars, below = TON.
+const STARS_FROM = 50;
+const DIRECT_SEND_RE = /^(?:\/send(?:ton|stars)?(?:@\w+)?\s+)?(\d+(?:[.,]\d+)?)\s+(@[A-Za-z0-9_]{4,32}|[A-Za-z0-9_\-]{48})$/;
 async function onGroup(env, m) {
   const me = await botName(env);
   // bot just added to a group: panel only if the group is allowed, otherwise ask the Admin (in private)
@@ -823,9 +848,10 @@ async function onGroup(env, m) {
     }
   }
   // "5 UQ...wallet"  or  "/sendton 5 UQ...wallet"  -> hot wallet sends TON right away
-  const dm = direct || (isCmd && cmd === "sendton" ? text.match(DIRECT_SEND_RE) : null);
-  if (dm) return adminSendTon(env, chat, m.message_id, dm[1], dm[2]);
-  if (isCmd && cmd === "sendton") return send(env, chat, N.info("TON ပို့ပုံစံ", "<code>/sendton 5 UQ...wallet</code>"));
+  const isSendCmd = isCmd && /^send(ton|stars)?$/.test(cmd);
+  const dm = direct || (isSendCmd ? text.match(DIRECT_SEND_RE) : null);
+  if (dm) return adminQuickSend(env, chat, m.message_id, dm[1], dm[2]);
+  if (isSendCmd) return send(env, chat, N.info("ပို့ပုံစံ", `TON (${STARS_FROM} အောက်): <code>5 UQ...wallet</code>\nStars (${STARS_FROM} နဲ့အထက်): <code>100 @username</code>`));
 
   if (cmd === "start" || cmd === "panel" || cmd === "help") return postPanel(env, chat);
   if (cmd === "shop") return postShop(env, chat);
@@ -892,6 +918,7 @@ const setState = (env, uid, s) => env.DB.put(`st:${uid}`, JSON.stringify(s), { e
 async function sendAddrEcho(env, chat, st, fixed) {
   const ton = st.product === "ton";
   const rows = [["Item", st.label], ["Price", String(st.price).replace("ကျပ် ", "") + " MMK"], [ton ? "Wallet address" : "Username", String(st.target)]];
+  if (!ton && st.tname) rows.push(["Name", st.tname]);
   await detailCard(env, chat, (fixed ? "ပြင်ပြီးပါပြီ - " : "") + "မှန်မမှန် စစ်ပါ", rows, `မှားနေရင် မှန်တဲ့ ${ton ? "address" : "@username"} ကို ပြန်ပို့ပါ`);
   return send(env, chat, await payInfo(env));
 }
@@ -916,6 +943,48 @@ export default {
   },
 };
 
+// Admin quick send. The amount decides what it is, so TON and Stars can never be mixed up:
+//   below 50  -> TON, needs a wallet address     (5 UQ...)
+//   50 and up -> Stars, needs an @username       (100 @username)
+async function adminQuickSend(env, chat, msgId, amountRaw, target) {
+  const amount = Number(String(amountRaw).replace(",", "."));
+  const isUser = target.startsWith("@");
+  if (amount >= STARS_FROM) {
+    if (!isUser || !Number.isInteger(amount))
+      return send(env, chat, N.err(`${STARS_FROM} နဲ့အထက်က Stars ပါ`, `Stars: <code>100 @username</code> (@username နဲ့ ကိန်းပြည့်)\nTON ပို့ချင်ရင် ${STARS_FROM} အောက် ပမာဏပဲ ရပါတယ် - ဘာမှ မပို့ရသေးပါ။`));
+    return adminSendStars(env, chat, msgId, amount, target);
+  }
+  if (isUser) return send(env, chat, N.err(`${STARS_FROM} အောက်က TON ပါ`, `TON: <code>5 UQ...wallet</code> (wallet address လိုပါတယ်)\nStars က ${STARS_FROM} နဲ့အထက်ပဲ ရပါတယ် - ဘာမှ မပို့ရသေးပါ။`));
+  return adminSendTon(env, chat, msgId, amountRaw, target);
+}
+
+// Admin Stars quick send via Fragment: finds the user (name shown in the receipt), then pays from the hot wallet.
+async function adminSendStars(env, chat, msgId, qty, user) {
+  if (qty > MAX_STARS) return send(env, chat, N.err("ပမာဏ မမှန်ပါ", `Stars ${MIN_STARS} ကနေ ${MAX_STARS} ကြားပဲ ရပါတယ်။`));
+  if (!(await fragConfig(env))) return send(env, chat, N.warn("Fragment session မထည့်ရသေးပါ", "Settings → Fragment ကနေ အရင်ထည့်ပါ။"));
+  const dupKey = `asend:${chat}:${msgId}`;
+  if (await env.DB.get(dupKey)) return;
+  await env.DB.put(dupKey, "1", { expirationTtl: 3600 });
+  const id = Date.now().toString(36);
+  const order = { id, uid: env.ADMIN_ID, username: "", product: "stars", label: `${qty} Stars`, qty, target: user, price: "ကျပ် -", status: "pending", admin: true };
+  await env.DB.put(`ord:${id}`, JSON.stringify(order));
+  let fq;
+  try {
+    fq = await fragmentQuote(env, order);
+    await env.DB.put(`fq:${id}`, JSON.stringify(fq), { expirationTtl: 900 });
+  } catch (e) {
+    order.status = "rejected";
+    await env.DB.put(`ord:${id}`, JSON.stringify(order));
+    return send(env, chat, N.err("Stars မပို့နိုင်ပါ", `${esc(e.message)}\nဘာမှ မပေးရသေးပါ။`));
+  }
+  const why = fragAutoBlock(env, await getCfg(env), order, fq);
+  if (why) {
+    await send(env, chat, N.warn("Auto မပို့သေးပါ", `${esc(why)}\nစစ်ပြီးမှ Pay နှိပ်ပါ။`));
+    return fragQuoteCard(env, chat, order, fq, true);
+  }
+  return fragmentFulfil(env, chat, null, order, fq);
+}
+
 // Hot wallet sends `amount` TON to `addr` (amount + wallet address is all that is needed). Admin only - callers check that.
 async function adminSendTon(env, chat, msgId, amountRaw, addr) {
   const amount = Number(String(amountRaw).replace(",", "."));
@@ -933,8 +1002,8 @@ async function adminSendTon(env, chat, msgId, amountRaw, addr) {
   const card = (note) => {
     const rows = [["Item", `${amount} TON`], ["To", addr], ["Status", STATUS[order.status] || order.status], ["Time", stamp()], ...(note ? [["Note", note]] : [])];
     return {
-      blocks: [rpara(`TON Order #${id}`, true), rtable(["Field", "Details"], rows)],
-      html: `<b>TON Order #${id}</b>\n<pre>` + rows.map(([k, v]) => k.padEnd(7) + ": " + esc(v)).join("\n") + "</pre>",
+      blocks: [rpara(`TON Transaction #${id}`, true), rtable(["Field", "Details"], rows)],
+      html: `<b>TON Transaction #${id}</b>\n<pre>` + rows.map(([k, v]) => k.padEnd(7) + ": " + esc(v)).join("\n") + "</pre>",
     };
   };
   const first = card();
@@ -1153,7 +1222,7 @@ async function onMessage(env, m) {
   // Admin direct send: "5 UQ..." or "/sendton 5 UQ..." -> hot wallet sends TON immediately
   if (isAdmin) {
     const mm = text.trim().match(DIRECT_SEND_RE);
-    if (mm) return adminSendTon(env, chat, m.message_id, mm[1], mm[2]);
+    if (mm) return adminQuickSend(env, chat, m.message_id, mm[1], mm[2]);
   }
   if (isAdmin && (text === "Pending" || text === "/pending")) {
     const os = await listOrders(env, (o) => ["pending", "approved", "check"].includes(o.status));
@@ -1184,6 +1253,12 @@ async function onMessage(env, m) {
       } catch {
         return send(env, chat, N.err("Wallet address မမှန်ပါ", "ပြန်စစ်ပြီး ပို့ပါ။"));
       }
+    } else if (st.product === "stars") {
+      if (!/^@?[A-Za-z0-9_]{4,32}$/.test(st.target)) return send(env, chat, N.err("@username မမှန်ပါ", "ဥပမာ <code>@myname</code> - ပြန်ပို့ပါ။"));
+      st.target = "@" + st.target.replace(/^@/, "");
+      const chk = await checkStarsUser(env, st.target, st.qty);
+      if (chk.ok === false) return send(env, chat, N.err("ဒီ username ကို Telegram မှာ ရှာမတွေ့ပါ", `${esc(st.target)}\nစာလုံးပေါင်း ပြန်စစ်ပြီး မှန်တဲ့ @username ပြန်ပို့ပါ။`));
+      st.tname = chk.ok ? chk.name : "";
     }
     st.step = "pay";
     await setState(env, uid, st);
@@ -1197,6 +1272,11 @@ async function onMessage(env, m) {
     if (st.product === "ton") { try { Address.parse(t); valid = true; } catch {} }
     else valid = /^@[A-Za-z0-9_]{4,32}$/.test(t);
     if (!valid) return send(env, chat, N.err("address / @username မမှန်ပါ", "ငွေလွှဲပြီးပြီဆိုရင် screenshot (ပုံ) ပို့ပါ။"));
+    if (st.product === "stars") {
+      const chk = await checkStarsUser(env, t, st.qty);
+      if (chk.ok === false) return send(env, chat, N.err("ဒီ username ကို Telegram မှာ ရှာမတွေ့ပါ", `${esc(t)}\nစာလုံးပေါင်း ပြန်စစ်ပြီး ပြန်ပို့ပါ။`));
+      st.tname = chk.ok ? chk.name : "";
+    }
     st.target = t;
     await setState(env, uid, st);
     return sendAddrEcho(env, chat, st, true);
@@ -1343,7 +1423,7 @@ async function onCallback(env, q) {
       }
       order.status = "done";
       await env.DB.put(`ord:${order.id}`, JSON.stringify(order));
-      await sendCard(env, order.uid, order, `<b>Order #${order.id} ပို့ပြီးပါပြီ</b>\nBlockchain မှာ ၁ မိနစ်ခန့် ကြာနိုင်ပါတယ်။`);
+      await sendTonReceipt(env, order.uid, order);
       await touchPins(env);
       return refreshCard(env, q, order);
     }
@@ -1400,6 +1480,7 @@ async function onCallback(env, q) {
     order.status = "done";
     await env.DB.put(`ord:${order.id}`, JSON.stringify(order));
     if (order.product === "stars") await sendStarReceipt(env, order.uid, order, await getSettings(env));
+    else if (order.product === "ton") await sendTonReceipt(env, order.uid, order);
     else await sendCard(env, order.uid, order, `<b>Order #${order.id} ပို့ပြီးပါပြီ</b>`);
     return refreshCard(env, q, order);
   }
@@ -1522,8 +1603,29 @@ async function fragRpc(env, method, params) {
   });
   let j;
   try { j = await r.json(); } catch { throw new Error(`Fragment ဖြေချက် မဖတ်နိုင်ပါ (HTTP ${r.status}) - cookie/hash မှားနေ (သို့) သက်တမ်းကုန်နေနိုင်`); }
-  if (!j || j.error || j.ok === false) throw new Error(String((j && j.error) || "Fragment error"));
+  if (!j || j.error || j.ok === false) {
+    const err = new Error(String((j && j.error) || "Fragment error"));
+    err.fromFragment = true;
+    throw err;
+  }
   return j;
+}
+
+// Customer-side check: does this @username exist on Telegram, and what is its display name? (Nothing is paid.)
+// Returns { ok:true, name } | { ok:false } (user not found) | { skipped:true } (no Fragment session / Fragment down -> never block the customer)
+async function checkStarsUser(env, target, qty) {
+  if (!(await fragConfig(env))) return { skipped: true };
+  try {
+    const username = String(target).replace(/^@/, "");
+    const found = await fragRpc(env, "searchStarsRecipient", { query: username, quantity: String(qty || 50) });
+    const f = found && found.found;
+    if (f && f.recipient) return { ok: true, name: String(f.name || "") };
+    return { ok: false };
+  } catch (e) {
+    if (e && e.fromFragment && /no .*(user|account)|not found|not exist|invalid/i.test(e.message)) return { ok: false };
+    console.log("checkStarsUser skipped", e && e.message);
+    return { skipped: true };
+  }
 }
 
 // Steps 1-3 only (find recipient, create request, get the payment quote). Nothing is paid here.
@@ -1654,10 +1756,10 @@ async function fragmentFulfil(env, chat, q, order, fq) {
   const stg = await getSettings(env);
   const { wallet } = await getWallet(env);
   const tv = [{ text: "View on Ton Viewer", url: `https://tonviewer.com/${wallet.address.toString({ bounceable: false })}` }];
-  await sendStarReceipt(env, order.uid, order, stg, { name: fq.name }, { reply_markup: { inline_keyboard: [tv] } });
+  if (!order.admin) await sendStarReceipt(env, order.uid, order, stg, { name: fq.name }, { reply_markup: { inline_keyboard: [tv] } });
   await touchPins(env);
   await sendStarReceipt(env, chat, order, stg, { name: fq.name, nano: fq.nano, admin: true, before: pay.before, after: pay.after }, { reply_markup: { inline_keyboard: [tv] } });
-  return refreshCard(env, q, order);
+  return q ? refreshCard(env, q, order) : undefined;
 }
 
 // ---------- Fragment menu (inline buttons, used by Fragment in Settings) ----------
