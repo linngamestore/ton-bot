@@ -1352,7 +1352,7 @@ async function onCallback(env, q) {
   if (act === "fr") {
     if (a === "set") {
       await setState(env, uid, { step: "fragset" });
-      return send(env, chat, "<b>Fragment session</b>\nစာကို paste လုပ်ပို့ပါ (<code>/setfragment ...</code> ပုံစံ ဒါမှမဟုတ် <code>hash|cookie</code>)။\nသင့်စာကို Bot က ချက်ချင်းဖျက်ပါမယ်။");
+      return send(env, chat, "<b>Fragment session</b>\nCookie-Editor က Export (JSON) လုပ်ထားတဲ့စာကို paste လုပ်ပို့ပါ။ (လမ်းညွှန်ကို ကြည့်ပါ)\nသင့်စာကို Bot က ချက်ချင်းဖျက်ပါမယ်။");
     }
     if (a === "test") {
       await setState(env, uid, { step: "fragtest" });
@@ -1802,24 +1802,43 @@ async function fragMenu(env, chat) {
   });
 }
 async function fragHelp(env, chat) {
-  await send(env, chat,
+  return send(env, chat,
     "<b>Fragment session ထည့်နည်း (ဖုန်းနဲ့)</b>\n" +
-    "1) Browser မှာ fragment.com/stars/buy ကို Telegram နဲ့ login ဝင်ပြီး Hot wallet ကို Connect လုပ်ပါ\n" +
-    "2) Address bar ကိုနှိပ်ပြီး <code>javascript:</code> ကို ကိုယ်တိုင်ရိုက်၊ အောက်ကစာကို ကူးပြီး ကပ်ပါ (Chrome က paste လုပ်ရင် ရှေ့က javascript: ကို ဖျက်တတ်လို့) → Go\n" +
-    "3) Copy ပြီးပါပြီ ပေါ်ရင် Fragment → Session ထည့်မယ် ကိုနှိပ်ပြီး paste လုပ်ပို့ပါ (Bot က သင့်စာကို ချက်ချင်းဖျက်ပါမယ်)\n" +
-    "4) စမ်းမယ် နဲ့ စမ်းကြည့်ပါ");
-  return send(env, chat, `<code>${esc(FRAG_BOOKMARKLET)}</code>`);
+    "Chrome က HttpOnly cookie ကို မပေးဖတ်လို့ Firefox နဲ့ လုပ်ရပါမယ်။\n" +
+    "1) Firefox (Android) ကို install လုပ်ပါ → Menu → Add-ons → <b>Cookie-Editor</b> ကို ထည့်ပါ\n" +
+    "2) Firefox မှာ fragment.com/stars/buy ကိုဖွင့်ပြီး Telegram နဲ့ login ဝင်ပါ (Connect Telegram)\n" +
+    "3) Menu → Extensions → Cookie-Editor ကိုဖွင့်ပါ → <b>Export</b> (JSON) ကိုနှိပ်ပါ (clipboard ထဲ ရောက်ပါမယ်)\n" +
+    "4) Bot မှာ Fragment → Session ထည့်မယ် → paste လုပ်ပို့ပါ (Bot က သင့်စာကို ချက်ချင်းဖျက်ပါမယ်)\n" +
+    "5) စမ်းမယ် နဲ့ စမ်းကြည့်ပါ\n\n" +
+    "Cookie ထဲမှာ <code>stel_ssid</code> <code>stel_token</code> ပါရင် မှန်ပါတယ်။");
 }
 async function saveFragment(env, chat, m, raw) {
-  const body = String(raw).replace(/^\/setfragment(?:@\w+)?\s*/, "");
+  const body = String(raw).replace(/^\/setfragment(?:@\w+)?\s*/, "").trim();
   api(env, "deleteMessage", { chat_id: chat, message_id: m.message_id }).catch(() => {}); // the cookie must not stay in the chat
-  const i = body.indexOf("|");
-  const hash = i > 0 ? body.slice(0, i).trim() : "";
-  const cookie = i > 0 ? body.slice(i + 1).trim() : "";
-  if (!/^[0-9a-f]{8,64}$/i.test(hash) || cookie.indexOf("stel_") < 0)
-    return send(env, chat, N.err("ပုံစံ မမှန်ပါ", "Fragment → လမ်းညွှန် အတိုင်း ပြန်လုပ်ပါ။"));
+  // Accepted: "hash|cookie header", a plain cookie header, or the JSON that the Cookie-Editor extension exports.
+  let hash = "", cookie = body;
+  const bar = body.indexOf("|");
+  if (bar > 0 && /^[0-9a-f]{8,64}$/i.test(body.slice(0, bar).trim())) { hash = body.slice(0, bar).trim(); cookie = body.slice(bar + 1).trim(); }
+  if (cookie.startsWith("[")) {
+    try {
+      const list = JSON.parse(cookie).filter((c) => c && c.name && (!c.domain || String(c.domain).includes("fragment.com")));
+      cookie = list.map((c) => `${c.name}=${c.value}`).join("; ");
+    } catch {
+      return send(env, chat, N.err("JSON မဖတ်နိုင်ပါ", "Cookie-Editor ရဲ့ Export ကို အပြည့်အစုံ ကူးပြီး ပြန်ပို့ပါ။"));
+    }
+  }
+  if (cookie.indexOf("stel_") < 0) return send(env, chat, N.err("ပုံစံ မမှန်ပါ", "Fragment → လမ်းညွှန် အတိုင်း ပြန်လုပ်ပါ။"));
+  if (!hash) {
+    // with a complete cookie the page itself gives the right hash
+    try {
+      const r = await fetch("https://fragment.com/stars/buy", { headers: { cookie, "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36" } });
+      hash = ((await r.text()).match(/\/api\?hash=([0-9a-f]+)/) || [])[1] || "";
+    } catch {}
+    if (!hash) return send(env, chat, N.err("Hash မတွေ့ပါ", "Cookie မပြည့်စုံ (သို့) သက်တမ်းကုန်နေနိုင်ပါတယ်။ Fragment မှာ login ဝင်ထားတာ စစ်ပြီး Export ပြန်လုပ်ပါ။"));
+  }
   await env.DB.put("fragment", JSON.stringify({ hash, cookie, at: Date.now() }));
-  return send(env, chat, N.ok("Fragment session သိမ်းပြီးပါပြီ", "သင့်စာကို chat ထဲက ဖျက်ပြီးပါပြီ။\nFragment → စမ်းမယ် နဲ့ စမ်းကြည့်ပါ။"));
+  const names = cookie.split(";").map((x) => x.trim().split("=")[0]).filter(Boolean).join(", ");
+  return send(env, chat, N.ok("Fragment session သိမ်းပြီးပါပြီ", `သင့်စာကို chat ထဲက ဖျက်ပြီးပါပြီ။\nCookie: <code>${esc(names)}</code>\nFragment → စမ်းမယ် နဲ့ စမ်းကြည့်ပါ။`));
 }
 async function fragTest(env, chat, un) {
   if (!(await fragConfig(env))) return send(env, chat, N.warn("Fragment session မထည့်ရသေးပါ", "Fragment ခလုတ်ကနေ ထည့်ပါ။"));
