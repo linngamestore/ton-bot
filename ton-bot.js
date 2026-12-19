@@ -1604,7 +1604,7 @@ async function fragRpc(env, method, params) {
   let j;
   try { j = await r.json(); } catch { throw new Error(`Fragment ဖြေချက် မဖတ်နိုင်ပါ (HTTP ${r.status}) - cookie/hash မှားနေ (သို့) သက်တမ်းကုန်နေနိုင်`); }
   if (!j || j.error || j.ok === false) {
-    const err = new Error(String((j && j.error) || "Fragment error"));
+    const err = new Error(`[${method}] ` + String((j && j.error) || "Fragment error"));
     err.fromFragment = true;
     throw err;
   }
@@ -1613,7 +1613,29 @@ async function fragRpc(env, method, params) {
 
 // Customer-side check: does this @username exist on Telegram, and what is its display name? (Nothing is paid.)
 // Returns { ok:true, name } | { ok:false } (user not found) | { skipped:true } (no Fragment session / Fragment down -> never block the customer)
+// t.me/<username> is public: it shows the display name for a real account and a "Contact @x" stub for an unused name.
+// No login, cookie or Fragment session needed. Anything unclear -> { skipped:true } so customers are never blocked by a parsing problem.
+async function tmeLookup(username) {
+  const r = await fetch(`https://t.me/${encodeURIComponent(username)}`, { headers: { "user-agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36" } });
+  if (!r.ok) return { skipped: true };
+  const html = await r.text();
+  const dec = (t) => String(t).replace(/<[^>]+>/g, "").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#0*39;/g, "'").replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n))).trim();
+  const og = (html.match(/<meta property="og:title" content="([^"]*)"/) || [])[1];
+  const tt = (html.match(/<div class="tgme_page_title"[^>]*>([\s\S]*?)<\/div>/) || [])[1];
+  const extra = dec((html.match(/<div class="tgme_page_extra"[^>]*>([\s\S]*?)<\/div>/) || [])[1] || "");
+  if (tt) {
+    if (/subscriber|member/i.test(extra)) return { ok: false }; // a channel / group can't receive Stars
+    const name = dec(tt);
+    return name ? { ok: true, name } : { skipped: true };
+  }
+  if (og && /^Telegram: Contact @/i.test(dec(og))) return { ok: false };
+  return { skipped: true };
+}
 async function checkStarsUser(env, target, qty) {
+  try {
+    const t = await tmeLookup(String(target).replace(/^@/, ""));
+    if (!t.skipped) return t;
+  } catch (e) { console.log("tmeLookup failed", e && e.message); }
   if (!(await fragConfig(env))) return { skipped: true };
   try {
     const username = String(target).replace(/^@/, "");
