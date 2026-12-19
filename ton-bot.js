@@ -1828,6 +1828,9 @@ async function fragTest(env, chat, un) {
     const fq = await fragmentQuote(env, { target: un, qty: 50 });
     return fragQuoteCard(env, chat, null, fq, false);
   } catch (e) {
-    return send(env, chat, `${esc(e.message)}`);
+    // diagnostics: cookie NAMES only (never values) + hash length, to see what the saved session is missing
+    const c = await fragConfig(env);
+    const names = c ? String(c.cookie).split(";").map((x) => x.trim().split("=")[0]).filter(Boolean).join(", ") : "-";
+    return send(env, chat, `${esc(e.message)}\n\nCookie: <code>${esc(names)}</code>\nHash: ${c ? String(c.hash).length : 0} လုံး`);
   }
 }
