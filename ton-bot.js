@@ -1583,6 +1583,8 @@ async function fragConfig(env) {
   return env.FRAGMENT_COOKIE && env.FRAGMENT_HASH ? { cookie: env.FRAGMENT_COOKIE, hash: env.FRAGMENT_HASH } : null;
 }
 // Run this on fragment.com/stars/buy (logged in): it copies the "/setfragment ..." message for you.
+// Same browser family as the phone that exported the cookie (Firefox Android); Fragment ties the session to it
+const FRAG_UA = "Mozilla/5.0 (Android 14; Mobile; rv:133.0) Gecko/133.0 Firefox/133.0";
 const FRAG_BOOKMARKLET = String.raw`javascript:(async()=>{var h=(document.documentElement.innerHTML.match(/\/api\?hash=([0-9a-f]+)/)||[])[1];var c=document.cookie;if(!h){alert('hash not found - open fragment.com/stars/buy while logged in');return;}if(c.indexOf('stel_')<0){alert('cookies are hidden (HttpOnly) - this way does not work');return;}var t='/setfragment '+h+'|'+c;try{await navigator.clipboard.writeText(t);alert('Copied - paste it in the bot chat');}catch(e){prompt('Copy this and send it to the bot',t);}})()`;
 
 async function fragRpc(env, method, params) {
@@ -1596,7 +1598,7 @@ async function fragRpc(env, method, params) {
       "x-requested-with": "XMLHttpRequest",
       origin: "https://fragment.com",
       referer: "https://fragment.com/stars/buy",
-      "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+      "user-agent": FRAG_UA,
       cookie: cfg.cookie,
     },
     body: new URLSearchParams({ method, ...params }).toString(),
@@ -1831,7 +1833,7 @@ async function saveFragment(env, chat, m, raw) {
   if (!hash) {
     // with a complete cookie the page itself gives the right hash
     try {
-      const r = await fetch("https://fragment.com/stars/buy", { headers: { cookie, "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36" } });
+      const r = await fetch("https://fragment.com/stars/buy", { headers: { cookie, "user-agent": FRAG_UA } });
       hash = ((await r.text()).match(/\/api\?hash=([0-9a-f]+)/) || [])[1] || "";
     } catch {}
     if (!hash) return send(env, chat, N.err("Hash မတွေ့ပါ", "Cookie မပြည့်စုံ (သို့) သက်တမ်းကုန်နေနိုင်ပါတယ်။ Fragment မှာ login ဝင်ထားတာ စစ်ပြီး Export ပြန်လုပ်ပါ။"));
