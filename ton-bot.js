@@ -1610,7 +1610,7 @@ async function fragRpc(env, method, params) {
   let j;
   try { j = await r.json(); } catch { throw new Error(`Fragment ဖြေချက် မဖတ်နိုင်ပါ (HTTP ${r.status}) - cookie/hash မှားနေ (သို့) သက်တမ်းကုန်နေနိုင်`); }
   if (!j || j.error || j.ok === false) {
-    const err = new Error(`[${method}] ` + String((j && j.error) || "Fragment error"));
+    const err = new Error(`[${method}] ` + String((j && j.error) || "Fragment error") + `\nHTTP ${r.status} · server: ${r.headers.get("server") || "-"} · cf-ray: ${r.headers.get("cf-ray") || "-"}\n${JSON.stringify(j).slice(0, 300)}`);
     err.fromFragment = true;
     throw err;
   }
