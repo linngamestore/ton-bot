@@ -235,7 +235,7 @@ async function previewReceipts(env, chat) {
 const ton4 = (n) => fromNano(n).replace(/(\.\d{4})\d+$/, "$1");
 const footerLine = (st) => {
   const f = String((st && st.footer) || "").trim();
-  return f ? (f.includes("=") ? f : `======= ${f} =======`) : "";
+  return f ? (f.includes("=") ? f : ` ${f} `) : "";
 };
 // Stars receipt rows. Customer version: Status, Last Update, Customer, Recipient, Stars, Price.
 // Admin version also has TON (Fragment cost), hot wallet Before/After and the network fee.
