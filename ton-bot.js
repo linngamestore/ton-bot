@@ -1547,27 +1547,49 @@ async function walletReport(env) {
   return list;
 }
 
+// toncenter error -> readable text (the real reason is in the response body, not in e.message)
+function tonErr(step, e) {
+  const d = e && e.response && e.response.data;
+  const why = d ? String(d.error || (typeof d === "string" ? d : JSON.stringify(d))).slice(0, 300) : (e && e.message) || String(e);
+  return new Error(`[${step}] ${why}`);
+}
+
 async function sendTon(env, to, amountTon, comment) {
   const { key, contract } = await getWallet(env);
   const value = toNano(String(amountTon));
-  const bal = await contract.getBalance();
+  // read-only calls: nothing has been broadcast yet, so retry and mark failures as safe
+  const read = async (step, fn) => {
+    for (let i = 0; ; i++) {
+      try { return await fn(); } catch (e) {
+        if (i >= 2) { const err = tonErr(step, e); err.safe = true; throw err; }
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+    }
+  };
+  const bal = await read("balance", () => contract.getBalance());
   if (bal < value + toNano("0.05")) {
     const err = new Error(`Hot wallet balance မလုံလောက်ပါ (${fromNano(bal)} TON)`);
     err.safe = true;
     throw err;
   }
-  const seqno = await contract.getSeqno();
-  await contract.sendTransfer({
-    secretKey: key.secretKey,
-    seqno,
-    sendMode: SendMode.PAY_GAS_SEPARATELY + SendMode.IGNORE_ERRORS,
-    messages: [internal({ to: Address.parse(to), value, bounce: false, body: comment })],
-  });
-  // wait (up to ~30s) until the wallet seqno increases, so back-to-back orders don't collide
+  const seqno = await read("seqno", () => contract.getSeqno());
+  let sendError = null;
+  try {
+    await contract.sendTransfer({
+      secretKey: key.secretKey,
+      seqno,
+      sendMode: SendMode.PAY_GAS_SEPARATELY + SendMode.IGNORE_ERRORS,
+      messages: [internal({ to: Address.parse(to), value, bounce: false, body: comment })],
+    });
+  } catch (e) {
+    sendError = tonErr("send", e); // may still have reached the network: confirm by seqno below
+  }
+  // wait (up to ~30s) until the wallet seqno increases; a failed poll must not fail the order
   for (let i = 0; i < 20; i++) {
     await new Promise((r) => setTimeout(r, 1500));
-    if ((await contract.getSeqno()) > seqno) return;
+    try { if ((await contract.getSeqno()) > seqno) return; } catch (e) { console.log("seqno poll", e && e.message); }
   }
+  throw sendError || new Error("[confirm] 30s အတွင်း အတည်မပြုနိုင်ပါ");
 }
 
 
